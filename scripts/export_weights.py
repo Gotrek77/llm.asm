@@ -538,6 +538,7 @@ MAX_K_V3 = 32768         # the qwen35 kernel's limit (MODEL_MAX_K with -DQWEN35)
 MAX_LAYERS = 255
 TOK_THINK_END = 151668   # highest special token id the engines hardcode
 CHUNK_ELEMS = 1 << 23    # elements quantized per step (bounds peak RAM)
+Q4K_CHUNK_ELEMS = 1 << 18  # the Q4_K scale search holds several arrays per weight
 
 
 def read_config(model_dir: str) -> dict:
@@ -641,18 +642,21 @@ def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
     xmin = np.minimum(np.min(x, axis=-1, keepdims=True), 0.0)
     xmax = np.max(x, axis=-1, keepdims=True)
     rng = np.where(xmax - xmin > 0, xmax - xmin, 1.0)
+    centered = x - xmin
+    wx = wts * x
     sw = np.sum(wts, axis=-1, keepdims=True)
-    sx = np.sum(wts * x, axis=-1, keepdims=True)
+    sx = np.sum(wx, axis=-1, keepdims=True)
     best_s = (rng / nmax)
     best_m = xmin
-    q = np.clip(np.rint((x - xmin) * (nmax / rng)), 0, nmax)
+    q = np.clip(np.rint(centered * (nmax / rng)), 0, nmax)
     best_err = np.sum(wts * (best_s * q + best_m - x) ** 2, axis=-1, keepdims=True)
     for k in range(nstep + 1):
         iscale = (rmin + rdelta * k + nmax) / rng
-        l = np.clip(np.rint(iscale * (x - xmin)), 0, nmax)
-        sl = np.sum(wts * l, axis=-1, keepdims=True)
-        sl2 = np.sum(wts * l * l, axis=-1, keepdims=True)
-        sxl = np.sum(wts * x * l, axis=-1, keepdims=True)
+        l = np.clip(np.rint(iscale * centered), 0, nmax)
+        wl = wts * l
+        sl = np.sum(wl, axis=-1, keepdims=True)
+        sl2 = np.sum(wl * l, axis=-1, keepdims=True)
+        sxl = np.sum(wx * l, axis=-1, keepdims=True)
         D = sw * sl2 - sl * sl
         ok = D > 0
         Ds = np.where(ok, D, 1.0)
@@ -706,7 +710,7 @@ def quantize_matrix_q4k_row_split(w: np.ndarray, imp=None) -> bytes:
     if imp is not None:
         assert imp.shape == (K,), f"imatrix shape {imp.shape} != ({K},)"
         imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
-    rows = max(1, CHUNK_ELEMS // K)
+    rows = max(1, Q4K_CHUNK_ELEMS // K)
     out = b"".join(_quantize_q4k_rows(w[r : r + rows], imp) for r in range(0, M, rows))
     assert len(out) == M * (K // 2 + K // 16)
     return out
@@ -772,7 +776,7 @@ def write_q4k_matrix(out, ck, name: str, expected_shape, imp=None, tied_check=No
         raise ExportError(f"{name}: K={K} is not a multiple of 256 (Q4_K super-block)")
     if imp is not None and getattr(imp, "shape", None) != (K,):
         raise ExportError(f"{name}: imatrix shape {getattr(imp, 'shape', None)} != ({K},)")
-    step = max(1, CHUNK_ELEMS // K)
+    step = max(1, Q4K_CHUNK_ELEMS // K)
     max_diff = 0.0
     for r0 in range(0, M, step):
         r1 = min(M, r0 + step)
