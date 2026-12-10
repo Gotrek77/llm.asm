@@ -794,37 +794,51 @@ pit_delay_us:
 timer_init:
     push    rbx
     push    r12
+    push    r13
+    push    r14
+    push    r15
 
     ; Warm up PIT channel 2 briefly (1 ms)
     mov     edi, 1193
     call    pit_wait_ticks
 
-    ; Measure RDTSC across 23,864 PIT ticks (~20.000 ms)
-    lfence
-    rdtsc
-    shl     rdx, 32
-    or      rax, rdx
-    mov     r12, rax                    ; t0
+    ; Take three independent 20 ms measurements.
+    ; The first sample can be heavily inflated during
+    ; early boot, especially under QEMU/KVM with UEFI.
+    call    .measure_tsc
+    mov     r13, rax
 
-    mov     edi, 23864
-    call    pit_wait_ticks
+    call    .measure_tsc
+    mov     r14, rax
 
-    lfence
-    rdtsc
-    shl     rdx, 32
-    or      rax, rdx
-    sub     rax, r12                    ; delta_tsc
+    call    .measure_tsc
+    mov     r15, rax
+
+    ; Sort three samples and retain the median.
+    cmp     r13, r14
+    jbe     .sort_2
+    xchg    r13, r14
+.sort_2:
+    cmp     r14, r15
+    jbe     .sort_3
+    xchg    r14, r15
+.sort_3:
+    cmp     r13, r14
+    jbe     .median
+    xchg    r13, r14
+.median:
+    mov     rax, r14
 
     ; tsc_hz = (delta_tsc * 1,193,182) / 23864
     mov     rcx, PIT_FREQ_HZ
-    mul     rcx                         ; rdx:rax = delta_tsc * PIT_FREQ_HZ
+    mul     rcx
     mov     rcx, 23864
-    div     rcx                         ; rax = tsc_hz
+    div     rcx
 
-    ; Sanity floor (>= 100 MHz) to prevent division by zero in weird emulators
+    ; Sanity floor (>= 100 MHz)
     cmp     rax, 100000000
     jae     .hz_ok
-    mov     rax, 2000000000             ; fallback 2.0 GHz
+    mov     rax, 2000000000
 .hz_ok:
     mov     [rel g_tsc_hz], rax
 
@@ -835,8 +849,28 @@ timer_init:
     div     rcx
     mov     [rel g_tsc_mhz], rax
 
+    pop     r15
+    pop     r14
+    pop     r13
     pop     r12
     pop     rbx
+    ret
+
+.measure_tsc:
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r12, rax
+
+    mov     edi, 23864
+    call    pit_wait_ticks
+
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, r12
     ret
 
 ; uint64 timer_ns(void) -> rax = nanoseconds since boot (_start)
