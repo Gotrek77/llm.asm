@@ -149,7 +149,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|---|---|---|
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Scaffold ready | Encoding base ready | **Help Wanted (PR #1!)** |
-| `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
+| `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified ([`asm-llm-gpu` on RTX 5090, `qwen35` on RTX 5090 Laptop](PORTING_SM120.md)) | **Bare-metal Help Wanted** |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | — | **Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
 

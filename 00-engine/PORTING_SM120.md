@@ -2,15 +2,17 @@
 
 Validated on an NVIDIA GeForce RTX 5090 (`GB202`, 32 GB, driver `620.73.04` open kernel module, Ubuntu 26.04 kernel `7.0.0-30`) with zero `libc`, zero `libcuda.so`, zero `nvcc` and zero `ptxas` at build or run time. `nvdisasm` and `ptxas` from CUDA `13.1` were used offline only, to check encodings and to read reference schedules.
 
-Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M) and the `q4k/test_q4k_bench` kernel suite. `qwen35`, `multi-arch` and the bare-metal UEFI driver are not ported.
+`qwen35` was validated later, on a different card: an RTX 5090 Laptop (PCI `10de:2c58`, 24 GB, driver `620.85.02`). Section 6 covers it; everything else here is about the desktop card and the dense engine.
+
+Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M), the `q4k/test_q4k_bench` kernel suite and `bin/qwen35` (Qwen3.5 and Qwen4). `multi-arch` and the bare-metal UEFI driver are not ported.
 
 Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keeps one source and is re-encoded at build time:
 
 ```sh
-make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to kernels/sm86/dense
+make TARGET=nvidia-gb20x          # passes SASS_DEFINES=-DSASS_SM120 to the kernel packs
 ```
 
-A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `qwen35` and `multi-arch` never get `-DSASS_SM120`, so they fail the same way on a 5090, and `make TARGET=nvidia-gb20x` does not build them.
+A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every Linux binary, so `gpu_init` attaches only the compute and copy classes its build runs on: `0xCEC0`/`0xCAB5` with `-DSASS_SM120`, `0xC9C0` or `0xC7C0` with `0xC7B5` without it. Any other GPU fails at that step, before anything is submitted, with a message naming the `make` line to use. `multi-arch` never gets `-DSASS_SM120`, so it fails the same way on a 5090, and `make TARGET=nvidia-gb20x` does not build it.
 
 ---
 
@@ -262,10 +264,62 @@ The last three rows come from one session, in which the previous row measured 71
 
 ---
 
-## 6. Remaining Work
+## 6. `qwen35` (`kernels/sm86/qwen35-moe`)
+
+Tested on an RTX 5090 Laptop, Linux only. The pack takes the same `-DSASS_SM120` route; its SM86 `.rodata` does not change.
+
+### What changed
+
+- **Encoding:** `S_LDG_E_U8` hardcoded the SM86 `URZ` index (49 slots), and `S_IMIN_U32_R` still emitted `IMNMX` (3 slots). `nvdisasm` accepts both, so `verify-sm120` compares the SM86 and SM120 disassembly.
+- **Timing:** 79 fixed-latency pairs (3.2) and 1,084 late register reads (3.8) fixed. Both counts are now 0.
+- **Stale L1 (3.6):** every kernel starts with `CCTL.IVALL`, not only the K-quant GEMMs, because the graphs chain QMDs over reused buffers. This is a precaution. On `Qwen3.5-0.8B-Q8_0` it costs about 4% of pp512 and less than 1% of decode.
+- **QMD v05:** built as v03 in cached memory and converted in place before upload. `cbuf0` moves up inside the same 1 KiB slot.
+- **MTP:** greedy decode with MTP gave different tokens than `--no-mtp`. Neither cause was specific to SM120, so the fix is in the shared host code. Baking the restore graphs overwrote `ple_prev`, which gave the first two tokens a wrong PLE context. The batch-2 verify graph also used FP32/HMMA kernels where single-token decode uses the int8 ones. The fix costs MTP about 8% of its speed (143 to 131 tok/s). It also moves the split-attention threshold from position 1,024 to 512 without MTP, `Qwen3.5` included.
+
+### Checks
+
+```sh
+cd 00-engine/kernels/sm86/qwen35-moe
+make verify-sm120      # offline; needs nvdisasm on PATH
+make test-qmd5         # offline
+python3 tests/test_parity.py ../../../bin/qwen35 "$MOE" --gpu 0 --kv-fp16 --dense "$DENSE"
+python3 tests/test_mtp.py ../../../bin/qwen35 "$QWEN4" "$PLE" --gpu 0
+```
+
+| Check | Result |
+|---|---|
+| `verify-sm120` | 127 kernels, 28,445 slots, 0 problems |
+| `test_parity.py --kv-fp16`, `Qwen3.5-35B-A3B-Q4_K_M` and `Qwen3.5-0.8B-Q8_0` | 4/4 |
+| `test_parity.py --kv-fp32`, `Qwen3.5-35B-A3B-Q4_K_M` | **fails**: the thinking case changes at output token 9 in every run. The two candidates are 0.33 nats apart, so it looks like a near-tie; not proven |
+| `test_logits.py`, 835 tokens, `Qwen3.5-0.8B-Q8_0` | **fails**: cosine 0.99787, limit 0.998 (RTX 3090: 0.99807). The reference is upstream llama.cpp `b12590`, not the pinned build in `REPORT.md` |
+| `test_logits.py`, `Qwen3.5-35B-A3B-Q4_K_M` | 3/3: 0.99842, 0.99888, 0.99819 |
+| `test_mtp.py`, `Qwen4-35B-A3B` `UD-IQ4_XS`: MTP against `--no-mtp`, 7 prompts, FP16 and FP32 cache | 14/14 |
+| `Qwen4` logits against llama.cpp `b12590`, 21, 197 and 835 tokens | cosine 0.968-0.993. llama.cpp batched against serial: 0.985-0.989 (21 and 197 tokens) |
+
+### Benchmarks
+
+RTX 5090 Laptop, `--bench --kv-fp16 --max-seq 4096`, median of three runs, tok/s. llama.cpp was not run for comparison.
+
+| Model | pp128 | pp512 | tg64 | tg128 |
+|---|---|---|---|---|
+| `Qwen3.5-35B-A3B-Q4_K_M` | 2,921 | 5,439 | 222.9 | 211.9 |
+| `Qwen3.5-0.8B-Q8_0` | 19,983 | 33,118 | 672.8 | 662.3 |
+| `Qwen4-35B-A3B` `UD-IQ4_XS` + PLE, `--no-mtp` | 1,888 | 3,809 | 129.2 | 126.7 |
+
+A first run with the PLE file out of the page cache gave pp512 1,601 on `Qwen4`. Over 1,000 generated tokens `Qwen4` reaches 131 tok/s with MTP and 122 without. `--bench` with MTP measured 79 tok/s before the MTP fix, which does not match real generation; not investigated.
+
+### Not tested
+
+- `Qwen4` above `--max-seq` 16,384 (21.1 GiB peak; 20.8 GiB at 4,096), and its tokenizer: llama.cpp `b12590` does not know the `qwen4` pre-tokenizer.
+- The MTP fix on an RTX 3090 or in a bare-metal boot. Both build.
+- `qwen35` on the desktop RTX 5090.
+
+---
+
+## 7. Remaining Work
 
 1. Two untested ways to drop the `CCTL.IVALL` in 3.6: a latch pair (`ARRIVE_AT_LATCH_*` on the parent, `WAIT_ON_LATCH_*` + `LATCH_ACQUIRE_INVALIDATE_*` on the child, as CUDA programmatic dependent launch sets them), or ending the chain before the affected GEMMs and sending `INVALIDATE_SHADER_CACHES` from the pushbuffer, as NVK and tinygrad do.
 1. `sass.py`: SM120 forms (URZ width, `BRA`, `VIMNMX`, `LDC`) and an SM120 latency model in `hazards.py`, so `make verify-sass TARGET=nvidia-gb20x` works.
-2. `qwen35-moe` and `multi-arch` packs: same `SASS_DEFINES` route plus a latency audit.
+2. `multi-arch` pack: same `SASS_DEFINES` route plus a latency audit.
 3. Performance: retune tile selection and grids for 170 SMs.
 4. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.

@@ -263,7 +263,7 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 - [`sidx04/llm.asm` (`riscv` branch)](https://github.com/sidx04/llm.asm/tree/riscv) — RISC-V (RV64GC, LP64D) Linux port of Phase 01 in pure riscv64 assembly, built on the AArch64 port above.
 - [`pochi111222/llm.asm-extended`](https://github.com/pochi111222/llm.asm-extended) — UEFI-native bare-metal OS based on `llm.asm`, with 64-bit memory management above 4 GiB and 1-4 core inference.
 
-Want to port `llm.asm` to a new GPU (RTX 4090 `sm89`, RTX 5090 `sm120`, AMD RDNA3, Intel Arc)? Start with [`00-engine/PORTING_GPU.md`](00-engine/PORTING_GPU.md) and [`00-engine/PORTING_SM89.md`](00-engine/PORTING_SM89.md). Building an external port, language binding, or downstream OS? Host it in your own repository and open an issue or PR with a link to list it here.
+Want to port `llm.asm` to a new GPU (RTX 4090 `sm89`, RTX 5090 `sm120`, AMD RDNA3, Intel Arc)? Start with [`00-engine/PORTING_GPU.md`](00-engine/PORTING_GPU.md), [`00-engine/PORTING_SM89.md`](00-engine/PORTING_SM89.md) and [`00-engine/PORTING_SM120.md`](00-engine/PORTING_SM120.md). Building an external port, language binding, or downstream OS? Host it in your own repository and open an issue or PR with a link to list it here.
 
 ## Contributing
 
