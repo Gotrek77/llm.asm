@@ -1,3 +1,5 @@
+; Decode attention switches to split-K stripes at this position.
+%define STRIPE_POSITION 512
 ; Slot layout: QMD at +0, cbuf0 after it, kernel arguments at cbuf0 + 0x160.
 ; Blackwell takes 384-byte v05 QMDs, so cbuf0 moves up and its size drops to
 ; what the arguments need. The QMDs are built as v03 in qmd_host and converted
@@ -397,7 +399,7 @@ run_decode_pool:
     push rbx
     push r12
     mov r12d,edi
-    cmp qword [position],1024
+    cmp qword [position],STRIPE_POSITION
     setae al
     cmp al,[dec_long]
     je .geometry_ready
