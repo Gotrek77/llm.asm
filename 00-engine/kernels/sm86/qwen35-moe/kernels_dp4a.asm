@@ -68,7 +68,7 @@
     S_IMAD_WIDE_U32_I   R22, R21, Q4K_BLOCK_BYTES, R22, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R21, 256,             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, 64,              R12, CTRL_ALU(1)
-    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
 
 .q4sw8_lp:
@@ -92,7 +92,7 @@
     S_IMAD_WIDE_U32_I   R22, R21, Q4K_BLOCK_BYTES, R22, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R8,  R21, 256,             R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R21, 64,              R12, CTRL_ALU(1)
-    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(4)
+    S_IADD3_I           R3,  R3, -1, RZ, CTRL_ALU(PAD120(4, 1))
     S_ISETP_U32_I       CMP_NE, P1, R3, 0, CTRL_YLD(13)
     S_BRA               .q4sw8_lp, PRED_PT, CTRL_ALU(5)
 
@@ -201,7 +201,7 @@ KERNEL k_router_rank256
         S_FSETP_R CMP_GE, P0, (24+_i), R13, CTRL_YLD(13), PRED_P1
         S_VOTE_ANY R16, P2, P0, CTRL_YLD(13)
         S_POPC R17, R16, CTRL_WR(4, 4)
-        S_IADD3_R R18, R18, R17, RZ, CTRL_WAIT(16, 4)
+        S_IADD3_R R18, R18, R17, RZ, CTRL_WAIT(16, PAD120(4, 1))
         %assign _i _i+1
     %endrep
     S_ISETP_U32_I CMP_GE, P0, R18, 8, CTRL_YLD(13)

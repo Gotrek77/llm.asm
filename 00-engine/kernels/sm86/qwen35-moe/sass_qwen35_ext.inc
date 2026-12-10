@@ -195,6 +195,14 @@
     S_FADD_I %2,%2,0x3f800000,ALU
     XU MUFU_RCP,%2,%2
 %endmacro
+; SM120: a chained kernel's first loads can hit L1 lines the previous kernel left, before
+; the QMD's own invalidate lands (PORTING_SM120.md 3.6). Every graph here is chained and
+; reuses its buffers, so every kernel drops L1 at entry.
+%macro KERNEL_ENTRY 0
+%ifdef SASS_SM120
+    S_CCTL_IVALL
+%endif
+%endmacro
 %macro KERNEL 1
     %if ($-$$) % 256
         %rep (256-(($-$$) % 256))/16
@@ -203,6 +211,7 @@
     %endif
     global %1
     %1:
+    KERNEL_ENTRY
 %endmacro
 %macro FINISH 0
     S_EXIT PRED_PT,CTRL_ALU(5)
