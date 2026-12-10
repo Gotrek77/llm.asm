@@ -1,3 +1,18 @@
+; Slot layout: QMD at +0, cbuf0 after it, kernel arguments at cbuf0 + 0x160.
+; Blackwell takes 384-byte v05 QMDs, so cbuf0 moves up and its size drops to
+; what the arguments need. The QMDs are built as v03 in qmd_host and converted
+; in place just before upload.
+QMD_SLOT equ 1024
+%ifdef SASS_SM120
+QMD_CBUF equ 0x180
+QMD_CBUF_SIZE4 equ (0x160+32*8)/16
+QMD_PAYLOAD equ 544/8
+extern gpu_qmd_to_v5
+%else
+QMD_CBUF equ 0x100
+QMD_CBUF_SIZE4 equ 0x30
+QMD_PAYLOAD equ 104
+%endif
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 section .bss
@@ -15,6 +30,12 @@ dec_fwd_cnt: resq 1
 dec_tot_cnt: resq 1
 alignb 64
 qmd_host: resb 4096*1024
+%ifdef SASS_SM120
+; Last forward QMD of the decode graph: linked to the head, or ending the graph.
+dec_v03: resb QMD_SIZE
+dec_linked_v5: resb 384
+dec_alone_v5: resb 384
+%endif
 program: resq 1
 stage: resq 1
 weights: resq 1
@@ -158,7 +179,7 @@ launch_ex:
     add rbx,qmd_host
     mov rdi,rbx
     mov edx,[k_prefetch]
-    lea rcx,[rbx+0x100]
+    lea rcx,[rbx+QMD_CBUF]
     mov r8d,[k_regs]
     mov r9d,[k_shmem]
     call gpu_fill_qmd_base
@@ -188,10 +209,10 @@ launch_ex:
     mov [rbx-1024+QMD_DEP0_PTR_OFF],edx
     or dword [rbx-1024+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
 .root:
-    add rax,256
+    add rax,QMD_CBUF
     mov [rbx+32*4],eax
     shr rax,32
-    or eax,(0x30<<19)
+    or eax,(QMD_CBUF_SIZE4<<19)
     mov rdx,[target_pool]
     cmp rdx,[qmd_pool]
     jne .cbuf_noinv
@@ -206,7 +227,7 @@ launch_ex:
     mov [rbx+56],eax
     mov ax,[k_block_x]
     mov [rbx+74],ax
-    lea rdi,[rbx+0x260]
+    lea rdi,[rbx+QMD_CBUF+0x160]
     lea rsi,[args]
     mov ecx,32
     rep movsq
@@ -244,6 +265,57 @@ submit_and_wait:
     pop rbx
     ret
 
+%ifdef SASS_SM120
+; Convert the [pending] QMDs in qmd_host from v03 to v05, in place. Slots do not
+; move, so the dependency pointers stay valid.
+qmds_to_v5:
+    push rbx
+    push r12
+    mov r12,[pending]
+    mov ebx,qmd_host
+.next:
+    mov rdi,rbx
+    mov rsi,rbx
+    xor edx,edx
+    call gpu_qmd_to_v5
+    add rbx,QMD_SLOT
+    dec r12
+    jnz .next
+    pop r12
+    pop rbx
+    ret
+; The end of the decode forward pass toggles between two states; build both.
+bake_decode_v5:
+    push rbx
+    mov rbx,[dec_fwd_cnt]
+    dec rbx
+    shl rbx,10
+    add rbx,qmd_host
+    mov rsi,rbx
+    mov edi,dec_v03
+    mov ecx,QMD_SIZE/8
+    rep movsq
+    and dword [dec_v03+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    mov dword [dec_v03+44],QMD_DW11_SYSMEMBAR
+    mov rax,[ctrl]
+    add rax,0x2000
+    mov [dec_v03+96],eax
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov [dec_v03+100],eax
+    mov edi,dec_v03
+    mov esi,dec_alone_v5
+    xor edx,edx
+    call gpu_qmd_to_v5
+    call qmds_to_v5
+    mov rsi,rbx
+    mov edi,dec_linked_v5
+    mov ecx,384/8
+    rep movsq
+    pop rbx
+    ret
+%endif
+
 ; Submit a complete linked dynamic device graph from qmd_host -> qmd_pool.
 flush_graph:
     push rbx
@@ -266,6 +338,9 @@ flush_graph:
     mov [rbx+100],eax
     mov rax,[sequence]
     mov [rbx+104],rax
+%ifdef SASS_SM120
+    call qmds_to_v5
+%endif
     mov rdx,[pending]
     shl rdx,10
     mov rdi,[qmd_pool]
@@ -300,6 +375,9 @@ bake_decode_pool:
     or eax,QMD_REL0_FLAGS_64B
     mov [rbx+100],eax
     mov qword [rbx+104],0
+%ifdef SASS_SM120
+    call bake_decode_v5
+%endif
     ; Upload entire decode graph to BAR-mapped VRAM ONCE!
     mov rdx,[dec_tot_cnt]
     shl rdx,10
@@ -336,11 +414,18 @@ run_decode_pool:
     cmp byte [dec_linked],1
     je .patch_tot_seq
     ; Relink dec_fwd_cnt-1 -> dec_fwd_cnt and disable its release0 (DW25=0!)
+%ifdef SASS_SM120
+    mov rdi,rbx
+    mov esi,dec_linked_v5
+    mov ecx,384/8
+    rep movsq
+%else
     mov dword [rbx+100],0
     mov dword [rbx+44],QMD_DW11_FLAGS
     mov eax,[rbx+QMD_DEP0_CTRL_OFF]
     or eax,QMD_DEP0_LINK
     mov [rbx+QMD_DEP0_CTRL_OFF],eax
+%endif
     mov byte [dec_linked],1
 .patch_tot_seq:
     mov rbx,[dec_tot_cnt]
@@ -348,7 +433,7 @@ run_decode_pool:
     shl rbx,10
     add rbx,[dec_pool]
     mov rax,[sequence]
-    mov [rbx+104],rax
+    mov [rbx+QMD_PAYLOAD],rax
     sfence
     mov rdi,[dec_pool]
     call submit_decode_and_wait
@@ -359,6 +444,12 @@ run_decode_pool:
     ; Forward only: unlink dec_fwd_cnt-1 and enable its release0 (DW24..27!)
     cmp byte [dec_linked],0
     je .patch_fwd_seq
+%ifdef SASS_SM120
+    mov rdi,rbx
+    mov esi,dec_alone_v5
+    mov ecx,384/8
+    rep movsq
+%else
     mov eax,[rbx+QMD_DEP0_CTRL_OFF]
     and eax,~QMD_DEP0_LINK
     mov [rbx+QMD_DEP0_CTRL_OFF],eax
@@ -369,10 +460,11 @@ run_decode_pool:
     shr rax,32
     or eax,QMD_REL0_FLAGS_64B
     mov [rbx+100],eax
+%endif
     mov byte [dec_linked],0
 .patch_fwd_seq:
     mov rax,[sequence]
-    mov [rbx+104],rax
+    mov [rbx+QMD_PAYLOAD],rax
     sfence
     mov rdi,[dec_pool]
     call submit_decode_and_wait
@@ -398,6 +490,10 @@ bake_static_pool:
     or ecx,QMD_REL0_FLAGS_64B
     mov [rbx+100],ecx
     mov qword [rbx+104],0
+%ifdef SASS_SM120
+    call qmds_to_v5
+    mov rax,[pending]
+%endif
     mov rdx,rax
     shl rdx,10
     mov rdi,r12
@@ -419,7 +515,7 @@ run_static_pool:
     shl rbx,10
     add rbx,rdi
     mov rax,[sequence]
-    mov [rbx+104],rax
+    mov [rbx+QMD_PAYLOAD],rax
     sfence
     call submit_decode_and_wait
     pop rbx

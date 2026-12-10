@@ -4,7 +4,7 @@ BUILD := build
 ASM := nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
-.PHONY: all verify verify-sm120 clean FORCE
+.PHONY: all verify verify-sm120 test-qmd5 clean FORCE
 all: $(BUILD)/qwen35
 clean:
 	rm -rf $(BUILD)
@@ -42,6 +42,12 @@ verify: $(BUILD)/qwen35
 	python3 tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
 	! readelf -l $(BUILD)/qwen35 | grep INTERP
 	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
+# SM120 QMD v05 conversion, offline: make test-qmd5
+test-qmd5:
+	$(MAKE) BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 build/sm120/nvrm.o
+	$(ASM) -DSASS_SM120 -o build/sm120/test_qmd5.o test_qmd5.asm
+	ld -static -nostdlib -z noexecstack -o build/sm120/test_qmd5 build/sm120/test_qmd5.o build/sm120/nvrm.o
+	build/sm120/test_qmd5
 # Offline SM120 gates (no GPU): encodings against the SM86 build, fixed latencies, scoreboards.
 verify-sm120:
 	$(MAKE) BUILD=build/sm86 build/sm86/kernels.o
