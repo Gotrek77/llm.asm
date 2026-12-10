@@ -226,6 +226,147 @@ def test_partial_local_initializers():
     print("PASS omitted local elements (int/byte/pointer/string, large array, loop, callbacks)")
 
 
+def test_nested_initializer_rows():
+    cases = [
+        ("{{1}, {2}}", [1, 0, 0, 2, 0, 0]),
+        ("{{1, 2}, {3, 4}}", [1, 2, 0, 3, 4, 0]),
+        ("{{1, 2, 3}, {4, 5, 6}}", [1, 2, 3, 4, 5, 6]),
+        ("{{}, {2}, {}}", [0, 0, 0, 2, 0, 0, 0, 0, 0]),
+        ("{{1,}, {2,},}", [1, 0, 0, 2, 0, 0]),
+        ("{1, 2, 3, 4}", [1, 2, 3, 4, 0, 0]),
+        ("{{1}, 2, 3, 4, {5}}", [1, 0, 0, 2, 3, 4, 5, 0, 0]),
+        ("{1, {2}, 3, {4}}", [1, 2, 3, 4, 0, 0]),
+        ("{{/* row */ (1 + 2)}, /* next */ {4}}", [3, 0, 0, 4, 0, 0]),
+    ]
+    for init, expected in cases:
+        for ctype, width in (("int", 4), ("unsigned char", 1)):
+            for inferred in (False, True):
+                rows = "" if inferred else str(len(expected) // 3)
+                declaration = f"{ctype} a[{rows}][3] = {init};"
+                checks = [f"a[{i // 3}][{i % 3}] != {value}"
+                          for i, value in enumerate(expected)]
+                checks.append(f"sizeof(a) != {len(expected) * width}")
+                result = " || ".join(checks)
+                for local in (False, True):
+                    code = f"""
+                    {'' if local else declaration}
+                    int dirty() {{ char data[256]; memset(data, 85, 256); return 0; }}
+                    int check() {{ {declaration if local else ''} return {result}; }}
+                    int main() {{ dirty(); return check(); }}
+                    """
+                    rc, out, err = run_c(code)
+                    assert rc == 0 and main_ret(out) == 0, (declaration, local, rc, out, err)
+
+    code = """
+    int total = 0;
+    int calls = 0;
+    void on_tick() {
+        int a[][3] = {{++calls}, {++calls}};
+        total += a[0][0] + a[1][0] + a[0][2] + a[1][2];
+        a[0][2] = 100;
+        a[1][2] = 100;
+    }
+    void on_draw() { num(10, 10, total, 0x4ade80); }
+    """
+    rc, out, err = run_c(code, ticks=3)
+    assert rc == 0 and "DRAW num(10,10,21,0x4ade80)" in out, (rc, out, err)
+
+    # Too many values in an inner brace must not spill into the next row.
+    for local in (False, True):
+        decl = "int a[2][3] = {{1,2,3,4}, {5}};"
+        code = f"{'' if local else decl} int main() {{ {decl if local else ''} return 0; }}"
+        rc, out, err = run_c(code)
+        assert rc == 2 and "COMPILE_ERR" in out, (local, rc, out, err)
+    print("PASS nested initializer rows (72 layouts, callback reuse, excess row diagnostics)")
+
+
+def test_sparse_global_initializer_rows():
+    # Padding must not consume the 256 slots reserved for explicit values.
+    for cols in (255, 256, 257):
+        for ctype, width in (("int", 4), ("unsigned char", 1)):
+            for inferred in (False, True):
+                for values in ((1, 2), (0, 2), (1, 0, 3)):
+                    rows = "" if inferred else str(len(values))
+                    init = ", ".join("{" + str(v) + "}" if v else "{}" for v in values)
+                    first = " || ".join(f"a[{i}][0] != {v}" for i, v in enumerate(values))
+                    code = f"""
+                    {ctype} a[{rows}][{cols}] = {{{init}}};
+                    int main() {{
+                        if ({first} || sizeof(a) != {len(values) * cols * width}) return 1;
+                        for (int i = 0; i < {len(values)}; i++)
+                            for (int j = 1; j < {cols}; j++)
+                                if (a[i][j] != 0) return 2;
+                        return 0;
+                    }}
+                    """
+                    rc, out, err = run_c(code)
+                    assert rc == 0 and main_ret(out) == 0, (ctype, rows, cols, values, rc, out, err)
+
+    init = ", ".join("{" + str(i + 1) + "}" for i in range(256))
+    code = f"""
+    int a[][2] = {{{init}}};
+    int main() {{
+        if (sizeof(a) != 2048) return 1;
+        for (int i = 0; i < 256; i++)
+            if (a[i][0] != i + 1 || a[i][1] != 0) return 2;
+        return 0;
+    }}
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+
+    # String allocations must remain separate from the array's destination.
+    for rows in ("2", ""):
+        code = f"""
+        char *a[{rows}][256] = {{{{"ab"}}, {{"cd"}}}};
+        int main() {{
+            if (a[0][0][0] != 'a' || a[0][0][1] != 'b' || a[0][0][2] != 0) return 1;
+            if (a[1][0][0] != 'c' || a[1][0][1] != 'd' || a[1][0][2] != 0) return 2;
+            for (int i = 0; i < 2; i++)
+                for (int j = 1; j < 256; j++)
+                    if (a[i][j] != 0) return 3;
+            return 0;
+        }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == 0, (rows, rc, out, err)
+    print("PASS sparse global rows (39 layouts, slot 255 boundary, 256 values, strings)")
+
+
+def test_global_initializer_capacity():
+    # The static region is 24 KiB, with the first 16 bytes reserved.
+    capacity = 24576 - 16
+    rejected = []
+    for ctype, width in (("int", 4), ("unsigned char", 1)):
+        cols = capacity // (2 * width)
+        for rows, init in (("2", " = {{1}, {2}}"), ("", " = {{1}, {2}}"), ("2", "")):
+            code = f"""
+            {ctype} a[{rows}][{cols}]{init};
+            int main() {{
+                return sizeof(a) != {capacity}
+                    || a[0][0] != {1 if init else 0} || a[1][0] != {2 if init else 0}
+                    || a[0][{cols - 1}] != 0 || a[1][{cols - 1}] != 0;
+            }}
+            """
+            rc, out, err = run_c(code)
+            assert rc == 0 and main_ret(out) == 0, (ctype, rows, init, rc, out, err)
+            rejected.append(f"{ctype} a[{rows}][{cols + 1}]{init};")
+
+    rejected += [
+        "int a[24577] = {1};",
+        "int a[2][24577] = {{1}, {2}};",
+        "unsigned char a[128][256] = {{1}, {2}};",
+        "unsigned char a[][12288] = {{}, {}, {}};",
+        # Earlier globals and string literals also consume the static region.
+        "int prefix = 7; int a[2][3070] = {{1}, {2}};",
+        'char *a[2][3070] = {{"a"}, {"b"}};',
+    ]
+    for declaration in rejected:
+        rc, out, err = run_c(declaration + " int main() { return 0; }")
+        assert rc == 2 and "Static data buffer full" in out, (declaration, rc, out, err)
+    print("PASS global initializer capacity (6 valid boundary layouts, 12 rejections)")
+
+
 def test_interactive_calculator():
     code = r"""
     #include <os.h>
@@ -404,6 +545,9 @@ if __name__ == "__main__":
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
     test_partial_local_initializers()
+    test_nested_initializer_rows()
+    test_sparse_global_initializer_rows()
+    test_global_initializer_capacity()
     test_interactive_calculator()
     test_snake_game()
     test_diagnostics()

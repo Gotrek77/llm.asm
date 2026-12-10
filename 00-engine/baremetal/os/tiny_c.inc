@@ -3281,14 +3281,12 @@ tc_peek_init_count:
     ; Outer '}' reached
     test r14d,1
     jz .br_fin
-    inc ecx
+    call .br_count
 .br_fin:
     mov eax,ecx
     test r12d,r12d
     jz .ret
-    test r14d,2
-    jnz .ret                            ; sub-braces already counted rows!
-    ; Flat 2D initializer: ceil(elems / dim2)
+    ; Count scalar slots, including the omitted slots in braced rows.
     add eax,r12d
     dec eax
     xor edx,edx
@@ -3301,8 +3299,8 @@ tc_peek_init_count:
     jne .br_lp
     test r13d,r13d
     jnz .br_lp
-    inc ecx
-    and r14d,~1                         ; clear seen_nonws for trailing comma check
+    call .br_count
+    xor r14d,r14d                       ; next outer item
     jmp .br_lp
 .br_other:
     or r14d,1
@@ -3327,6 +3325,25 @@ tc_peek_init_count:
     jne .br_qlp
     jmp .br_lp
 
+.br_count:
+    test r14d,1
+    jz .br_count_ret
+    test r14d,2
+    jz .br_count_one
+    test r12d,r12d
+    jz .br_count_one
+    mov eax,ecx
+    xor edx,edx
+    div r12d
+    test edx,edx
+    jnz .br_count_one                  ; braces around a scalar within a row
+    add ecx,r12d
+    ret
+.br_count_one:
+    inc ecx
+.br_count_ret:
+    ret
+
 .fail:
     xor eax,eax
 .ret:
@@ -3335,6 +3352,49 @@ tc_peek_init_count:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; Emit memset(local_offset, 0, byte_count) using the existing bounded VM call.
+; edi = local offset, esi = byte count. Preserves callee-saved registers.
+tc_emit_local_zero:
+    push rbx
+    mov ebx,esi
+    mov esi,edi
+    mov edi,OP_LEA_L
+    call tc_emit
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_IMM
+    call tc_emit
+    mov edi,OP_PUSH
+    call tc_emit
+    mov edi,OP_IMM
+    mov esi,ebx
+    call tc_emit
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_SYS
+    mov esi,(3 << 8) | SYS_MEMSET
+    call tc_emit
+    pop rbx
+    ret
+
+; edi = next scalar index, esi = second dimension (0 for a 1D array).
+; A brace at a row boundary encloses a row, otherwise it encloses one scalar.
+tc_init_brace_end:
+    lea eax,[rdi+1]
+    test esi,esi
+    jz .done
+    mov eax,edi
+    xor edx,edx
+    div esi
+    lea eax,[rdi+1]
+    test edx,edx
+    jnz .done
+    lea eax,[rdi+rsi]
+.done:
     ret
 
 ; tc_parse_local_decl(edi=expect_semi)
@@ -3354,6 +3414,7 @@ tc_parse_local_decl:
     ; [rsp+20] = dim2
     ; [rsp+24] = elem_sz
     ; [rsp+28] = is_arr
+    ; [rsp+32] = end index of the current inner brace
     mov [rsp+0],edi
     call tc_parse_base_type
     mov [rsp+4],eax
@@ -3518,9 +3579,18 @@ tc_parse_local_decl:
     test ebx,ebx
     jnz .bad_init
     mov ebx,1
+    mov edi,r14d
+    mov esi,[rsp+20]
+    call tc_init_brace_end
+    mov [rsp+32],eax
     call tc_next
     jmp .ai_lp
 .ai_elem:
+    test ebx,ebx
+    jz .ai_capacity
+    cmp r14d,[rsp+32]
+    jae .bad_init
+.ai_capacity:
     cmp r14d,r15d
     jae .ai_skip
     mov eax,r14d
@@ -3560,6 +3630,19 @@ tc_parse_local_decl:
     mov edi,'}'
     lea rsi,[k_tc_err_rbrace]
     call tc_expect
+    mov eax,[rsp+32]
+    cmp eax,r15d
+    cmova eax,r15d                     ; keep writes within the declared array
+    sub eax,r14d
+    jle .ai_row_done
+    imul eax,[rsp+24]
+    mov esi,eax
+    mov edi,r14d
+    imul edi,[rsp+24]
+    add edi,[rsp+12]
+    call tc_emit_local_zero
+.ai_row_done:
+    mov r14d,[rsp+32]
     xor ebx,ebx
     cmp dword [tc_tok],','
     jne .ai_lp
@@ -3608,29 +3691,11 @@ tc_parse_local_decl:
     ; the bounded VM memset so large arrays need only seven bytecode ops.
     cmp ebx,r12d
     jae .next_decl
-    mov edi,OP_LEA_L
-    mov esi,[rsp+12]
-    add esi,ebx
-    call tc_emit
-    mov edi,OP_PUSH
-    xor esi,esi
-    call tc_emit
-    mov edi,OP_IMM
-    xor esi,esi
-    call tc_emit
-    mov edi,OP_PUSH
-    xor esi,esi
-    call tc_emit
-    mov edi,OP_IMM
+    mov edi,[rsp+12]
+    add edi,ebx
     mov esi,r12d
     sub esi,ebx
-    call tc_emit
-    mov edi,OP_PUSH
-    xor esi,esi
-    call tc_emit
-    mov edi,OP_SYS
-    mov esi,(3 << 8) | SYS_MEMSET
-    call tc_emit
+    call tc_emit_local_zero
     jmp .next_decl
 
 .bad_init:
@@ -4202,9 +4267,9 @@ tc_parse_top:
     push r13
     push r14
     push r15
-    ; Reserve temp buffer for global array brace initializers (256 dwords = 1024 B)
+    ; Reserve 256 (value, destination index) pairs for global brace initializers
     ; plus 64 bytes of local variables!
-    sub rsp,1104
+    sub rsp,2128
     ; [rsp+0]   = base_ty
     ; [rsp+4]   = decl_ty
     ; [rsp+8]   = dim1
@@ -4214,8 +4279,9 @@ tc_parse_top:
     ; [rsp+24]  = param_cnt
     ; [rsp+28]  = ent_pc
     ; [rsp+32]  = fn_ptr (u64)
-    ; [rsp+40]  = init_cnt (u32)
-    ; [rsp+64..1087] = temp u32[256] init values
+    ; [rsp+40]  = number of collected explicit values (u32)
+    ; [rsp+44]  = end index of the current inner brace
+    ; [rsp+64..2111] = temp (u32 value, u32 index)[256]
 
     ; Skip stray top-level semicolons
     cmp dword [tc_tok],';'
@@ -4441,6 +4507,9 @@ tc_parse_top:
     lea rdi,[k_tc_err_arrdim]
     jmp tc_error
 .g_d1_ok:
+    ; Bound the full constant before narrowing it to a stored dimension.
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov [rsp+8],eax
 .g_d1_cl:
     mov edi,']'
@@ -4455,6 +4524,8 @@ tc_parse_top:
     lea rdi,[k_tc_err_arrdim]
     jmp tc_error
 .g_d2_ok:
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov [rsp+12],eax
     mov edi,']'
     lea rsi,[k_tc_err_rbrack]
@@ -4476,15 +4547,22 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .ga_nd2
-    imul eax,ecx
+    imul rax,rcx
 .ga_nd2:
-    imul eax,[rsp+16]
+    mov ecx,[rsp+16]
+    imul rax,rcx
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r12d,eax                        ; total bytes
     mov edi,eax
     mov esi,[rsp+16]
     call tc_alloc_static
     mov ebx,eax                         ; static off
     jmp .g_add_sym
+
+.g_datafull:
+    lea rdi,[k_tc_err_datafull]
+    jmp tc_error
 
 .g_arr_init:
     call tc_next
@@ -4535,7 +4613,8 @@ tc_parse_top:
 
 .g_arr_brace:
     call tc_next                        ; consume '{'
-    xor r14d,r14d                       ; init count
+    xor r14d,r14d                       ; logical element index, including padding
+    mov dword [rsp+40],0
     xor ebx,ebx                         ; sub-brace depth (0 or 1 for 2D rows)
 .gb_lp:
     cmp dword [tc_tok],'}'
@@ -4545,18 +4624,35 @@ tc_parse_top:
     test ebx,ebx
     jnz .gb_bad
     mov ebx,1
+    mov edi,r14d
+    mov esi,[rsp+12]
+    call tc_init_brace_end
+    ; Both inputs are bounded, so the row end cannot wrap before this check.
+    cmp eax,TC_DATA_STATIC_MAX
+    ja .g_datafull
+    mov [rsp+44],eax
     call tc_next
     jmp .gb_lp
 .gb_bad:
     lea rdi,[k_tc_err_expr]
     jmp tc_error
 .gb_elem:
+    test ebx,ebx
+    jz .gb_value
+    cmp r14d,[rsp+44]
+    jae .gb_bad
+.gb_value:
     call tc_const_expr
-    cmp r14d,256
+    mov ecx,[rsp+40]
+    cmp ecx,256
     jae .gb_skip
-    mov [rsp+64+r14*4],eax
+    mov [rsp+64+rcx*8],eax
+    mov [rsp+68+rcx*8],r14d
+    inc dword [rsp+40]
 .gb_skip:
     inc r14d
+    cmp r14d,TC_DATA_STATIC_MAX
+    ja .g_datafull
     cmp dword [tc_tok],','
     jne .gb_chk_sub
     call tc_next
@@ -4570,6 +4666,8 @@ tc_parse_top:
     mov edi,'}'
     lea rsi,[k_tc_err_rbrace]
     call tc_expect
+    ; Static data starts zeroed; omitted elements need no staging entries.
+    mov r14d,[rsp+44]
     xor ebx,ebx
     cmp dword [tc_tok],','
     jne .gb_lp
@@ -4587,10 +4685,10 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .gb_nodiv
-    add eax,ecx
-    dec eax
+    add rax,rcx
+    dec rax
     xor edx,edx
-    div ecx
+    div rcx
 .gb_nodiv:
     test eax,eax
     jnz .gb_setd1
@@ -4601,39 +4699,40 @@ tc_parse_top:
     mov ecx,[rsp+12]
     test ecx,ecx
     jz .gb_nd2
-    imul eax,ecx
+    imul rax,rcx
 .gb_nd2:
+    ; Validate the full element and byte extents before narrowing or writing.
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r13d,eax                        ; total elem count
-    imul eax,[rsp+16]
+    mov ecx,[rsp+16]
+    imul rax,rcx
+    cmp rax,TC_DATA_STATIC_MAX
+    ja .g_datafull
     mov r12d,eax                        ; total bytes
     mov edi,eax
     mov esi,[rsp+16]
     call tc_alloc_static
     mov ebx,eax                         ; static off
-    ; Write collected values into data_buf[ebx..]
+    ; Write explicit values at their logical indices; leave padding zeroed.
     mov r15,[tc_data_buf]
     xor ecx,ecx
-    cmp r14d,r13d
-    jbe .gb_lim
-    mov r14d,r13d
-.gb_lim:
-    cmp r14d,256
-    jbe .gb_wr
-    mov r14d,256
 .gb_wr:
-    cmp ecx,r14d
+    cmp ecx,[rsp+40]
     jae .g_add_sym
-    mov eax,[rsp+64+rcx*4]
+    mov edx,[rsp+68+rcx*8]
+    cmp edx,r13d
+    jae .g_add_sym
+    mov eax,[rsp+64+rcx*8]
     cmp dword [rsp+16],1
     je .gb_w1
-    mov edx,ecx
     shl edx,2
     add edx,ebx
     mov [r15+rdx],eax
     inc ecx
     jmp .gb_wr
 .gb_w1:
-    lea edx,[ebx+ecx]
+    lea edx,[ebx+edx]
     mov [r15+rdx],al
     inc ecx
     jmp .gb_wr
@@ -4695,7 +4794,7 @@ tc_parse_top:
     call tc_expect
 
 .done:
-    add rsp,1104
+    add rsp,2128
     pop r15
     pop r14
     pop r13
