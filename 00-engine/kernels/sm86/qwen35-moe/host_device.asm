@@ -1,3 +1,5 @@
+; Decode attention switches to split-K stripes at this position.
+%define STRIPE_POSITION 512
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 section .bss
@@ -319,7 +321,7 @@ run_decode_pool:
     push rbx
     push r12
     mov r12d,edi
-    cmp qword [position],1024
+    cmp qword [position],STRIPE_POSITION
     setae al
     cmp al,[dec_long]
     je .geometry_ready
