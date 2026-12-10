@@ -41,7 +41,7 @@ from spec_sass.qwen3_q4k import (
     prepare_or_load_qwen3_q4k,
     upload_qwen3_to_gpu,
 )
-from spec_sass.runtime_bridge import SpecSassRuntime
+from spec_sass.runtime_bridge import AbbaResult, SpecSassRuntime
 from spec_sass.sass_mutator import SM86CubinMutator
 
 try:
@@ -80,6 +80,9 @@ MODEL_PRESETS = {
     },
 }
 
+CROSS_CARD_ROUNDS = 6
+CROSS_CARD_ITERS = 80
+
 
 def _make_q4k_bench_data(M: int, K: int, B: int, seed: int = 2026) -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
@@ -92,6 +95,25 @@ def _make_q4k_bench_data(M: int, K: int, B: int, seed: int = 2026) -> tuple[np.n
     W_arr = np.ascontiguousarray(W_raw.reshape(-1))
     X_arr = np.ascontiguousarray(rng.standard_normal((B, K), dtype=np.float32))
     return W_arr, X_arr
+
+
+def _measure_card_transfer(
+    rt: SpecSassRuntime, bench_handle: int, *,
+    conservative: int, o1: int, o3: int, champion: int, start_baab: bool,
+) -> tuple[AbbaResult, AbbaResult, AbbaResult, AbbaResult]:
+    rt.bench_abba(conservative, conservative, bench_handle, rounds=3, iters=300, start_baab=start_baab)
+
+    def bench(a: int, b: int) -> AbbaResult:
+        return rt.bench_abba(
+            a, b, bench_handle, rounds=CROSS_CARD_ROUNDS, iters=CROSS_CARD_ITERS, start_baab=start_baab,
+        )
+
+    return (
+        bench(conservative, conservative),
+        bench(conservative, champion),
+        bench(o1, champion),
+        bench(o3, champion),
+    )
 
 
 def run_demo(args: argparse.Namespace) -> int:
@@ -338,18 +360,14 @@ def run_demo(args: argparse.Namespace) -> int:
     slot_champ_g0, ld_champ_g0 = rt0.load_mutant(best_cubin, "q4k_gemm_b8", batch_cap=8, is_golden=False)
     slot_champ_g1 = report_opt.champion_slot
 
-    # Warm GPU 0 clocks cleanly on the anchor kernel before cross-card A/A + BAAB
-    rt0.bench_abba(slot_cons_g0, slot_cons_g0, bh0, rounds=3, iters=300)
-    aa_g0 = rt0.bench_abba(slot_cons_g0, slot_cons_g0, bh0, rounds=4, iters=80)
-
-    # GPU 1 (ABBA, start_baab=False) vs GPU 0 (BAAB, start_baab=True)
-    g1_vs_cons = report_opt.abba_final
-    g1_vs_o1 = rt1.bench_abba(slot_o1_g1, slot_champ_g1, bh1, rounds=6, iters=80, start_baab=False)
-    g1_vs_o3 = rt1.bench_abba(slot_o3_g1, slot_champ_g1, bh1, rounds=6, iters=80, start_baab=False)
-
-    g0_vs_cons = rt0.bench_abba(slot_cons_g0, slot_champ_g0, bh0, rounds=6, iters=80, start_baab=True)
-    g0_vs_o1 = rt0.bench_abba(slot_o1_g0, slot_champ_g0, bh0, rounds=6, iters=80, start_baab=True)
-    g0_vs_o3 = rt0.bench_abba(slot_o3_g0, slot_champ_g0, bh0, rounds=6, iters=80, start_baab=True)
+    aa_g1, g1_vs_cons, g1_vs_o1, g1_vs_o3 = _measure_card_transfer(
+        rt1, bh1, conservative=slot_cons_g1, o1=slot_o1_g1, o3=slot_o3_g1,
+        champion=slot_champ_g1, start_baab=False,
+    )
+    aa_g0, g0_vs_cons, g0_vs_o1, g0_vs_o3 = _measure_card_transfer(
+        rt0, bh0, conservative=slot_cons_g0, o1=slot_o1_g0, o3=slot_o3_g0,
+        champion=slot_champ_g0, start_baab=True,
+    )
 
     # Hardware 4/82-SM Green Context Judge proof (Clean Champion vs Injected LDS-wait Fault)
     fault_cubin, fault_meta = mut_o3.emit_fault_injected_cubin(best_state, "strip_lds_wait")
@@ -359,7 +377,7 @@ def run_demo(args: argparse.Namespace) -> int:
     swap_us_sample = rt0.swap_active(slot_champ_g0)
 
     log(
-        f"  [GPU 1 ABBA — Evolution Card {hw1['pci_bus_id']}] (A/A noise = {report_opt.aa_noise_pct:.3f}%):\n"
+        f"  [GPU 1 ABBA — Evolution Card {hw1['pci_bus_id']}] (A/A noise = {abs(aa_g1.delta_pct):.3f}%):\n"
         f"    vs Conservative SASS : {g1_vs_cons.med_a_us:.2f} -> {g1_vs_cons.med_b_us:.2f} us ({g1_vs_cons.delta_pct:+.2f}%, clk {g1_vs_cons.clk_delta_pct:+.2f}%, exact={g1_vs_cons.exact})\n"
         f"    vs ptxas -O1 (77r)   : {g1_vs_o1.med_a_us:.2f} -> {g1_vs_o1.med_b_us:.2f} us ({g1_vs_o1.delta_pct:+.2f}%, clk {g1_vs_o1.clk_delta_pct:+.2f}%, exact={g1_vs_o1.exact})\n"
         f"    vs ptxas -O3 (94r)   : {g1_vs_o3.med_a_us:.2f} -> {g1_vs_o3.med_b_us:.2f} us ({g1_vs_o3.delta_pct:+.2f}%, clk {g1_vs_o3.clk_delta_pct:+.2f}%, exact={g1_vs_o3.exact})\n"
@@ -508,7 +526,9 @@ def run_demo(args: argparse.Namespace) -> int:
             "midstream_climb_pct": live_climb_pct,
         },
         "cross_card_verification": {
-            "gpu1_aa_noise_pct": report_opt.aa_noise_pct,
+            "rounds": CROSS_CARD_ROUNDS,
+            "iters_per_sample": CROSS_CARD_ITERS,
+            "gpu1_aa_noise_pct": abs(aa_g1.delta_pct),
             "gpu0_aa_noise_pct": abs(aa_g0.delta_pct),
             "gpu1_abba_vs_conservative": g1_vs_cons.__dict__,
             "gpu1_abba_vs_o1": g1_vs_o1.__dict__,
