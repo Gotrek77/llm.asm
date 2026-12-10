@@ -804,7 +804,15 @@ fb_console_putc:
 .bs:
     mov     eax, [rel fbc_col]
     test    eax, eax
-    jz      .ret
+    jnz     .bs_erase
+    cmp     dword [rel fbc_row], 0
+    je      .ret
+    dec     dword [rel fbc_row]
+    mov     eax, FBC_COLS
+    mov     ecx, SPLIT_COLS
+    cmp     dword [rel g_split_mode], 0
+    cmovne  eax, ecx
+.bs_erase:
     dec     eax
     mov     [rel fbc_col], eax
     mov     edi, eax
@@ -993,6 +1001,8 @@ console_readline:
     call    serial_putc
     mov     al, 8
     call    serial_putc
+    cmp     byte [r12 + rbx], 0x7E
+    ja      .poll
     mov     dil, 8
     call    fb_console_putc
     jmp     .poll
