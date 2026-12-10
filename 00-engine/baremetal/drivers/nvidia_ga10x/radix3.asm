@@ -132,7 +132,11 @@ api fw_sections
     pop rbx
     ret
 fw_names:
+%ifdef GPU_TARGET_AD10X
+    db 9,'.fwimage',0,11,'.fwversion',0,19,'.fwsignature_ad10x',0
+%else
     db 9,'.fwimage',0,11,'.fwversion',0,19,'.fwsignature_ga10x',0
+%endif
 
 ; (CPU table arena, capacity bytes, arena DMA, frame DMA list, frame count).
 ; Root, middle and leaf pages in that order. Returns bytes occupied or zero.

@@ -13,6 +13,11 @@ from oracle import FIELDS, oracle
 from uvm_reference import compile_reference
 
 layout, transport = oracle(sys.argv[2])
+# fw_sections picks the signature section of the target libgpu.so was built for (radix3.asm).
+# Offsets are for the pinned 610.43.02 gsp_ga10x.bin.
+SIGNATURES = {"nvidia-ga10x": ("GA10x", 0x505e06e), "nvidia-ad10x": ("AD10x", 0x505d06e)}
+TARGET = sys.argv[3] if len(sys.argv) > 3 else "nvidia-ga10x"
+assert TARGET in SIGNATURES, f"no firmware signature expectation for TARGET={TARGET}"
 lib = C.CDLL("build/libgpu.so")
 rng = random.Random(6104302)
 
@@ -191,8 +196,9 @@ def firmware_tests(path):
         ref = C.c_ubyte.from_buffer(data)
         sections = (C.c_uint64*6)()
         assert asm("fw_sections",ref,len(data),sections)
-        assert tuple(sections)==(0x40,0x5053000,0x5053064,10,0x505e06e,4096)
-        print(f"PASS {path}: {len(data):,} bytes SHA256={digest}; ELF image/version/GA10x signature {list(sections)}")
+        chip, signature = SIGNATURES[TARGET]
+        assert tuple(sections)==(0x40,0x5053000,0x5053064,10,signature,4096)
+        print(f"PASS {path}: {len(data):,} bytes SHA256={digest}; ELF image/version/{chip} signature {list(sections)}")
         for offset,value in [(40,b"\xff"*8),(62,b"\xff\xff"),(sections[2],b"X"),(0x505f3d8+64+24,b"\xff"*8)]:
             original=data[offset:offset+len(value)]
             data[offset:offset+len(value)] = value

@@ -148,7 +148,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | Target (`TARGET=`) | GPU Family | ISA | Bare-Metal OS | Linux Static | Status |
 |---|---|---|---|---|---|
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
-| `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Scaffold ready | Encoding base ready | **Help Wanted (PR #1!)** |
+| `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
 | `nvidia-gb20x` | **RTX 5090 / 5080** | `sm120` | — | Verified (RTX 5090, `asm-llm-gpu`) | **Bare-metal Help Wanted** |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | — | **Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |

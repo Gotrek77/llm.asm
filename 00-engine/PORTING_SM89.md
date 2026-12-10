@@ -53,8 +53,18 @@ make verify-sass TARGET=nvidia-ga10x NVDISASM=/usr/local/cuda/bin/nvdisasm
 
 ---
 
-## 4. Remaining Work for Bare-Metal UEFI (`baremetal/drivers/nvidia_ad10x/`)
+## 4. Bare-Metal UEFI (`TARGET=nvidia-ad10x`, verified on RTX 4090 `10de:2684`)
 
-1. Clone/share `baremetal/drivers/nvidia_ga10x/` into `baremetal/drivers/nvidia_ad10x/`.
-2. Add AD10x PCI IDs (RTX 4090 `2684`, 4080 Super `2702`, 4080 `2704`, 4070 Ti `2782`, L40S `26B9`, L40 `26B5`, RTX 6000 Ada `26B1`).
-3. Switch compute class `0xC7C0 -> 0xC9C0` and QMD DW51 `SASS_VERSION` `0x86 -> 0x89` in GSP RPC launch paths (keep `0xC7B5`, `0xC56F`, QMD v03_00, `gsp_ga10x.bin`, and `sass_decode_sm86.inc` unchanged).
+`TARGET=nvidia-ad10x` builds the shared `baremetal/drivers/nvidia_ga10x/` sources with `-DGPU_TARGET_AD10X`; only the PCI table lives in `baremetal/drivers/nvidia_ad10x/pci_ids.inc`. The `nvidia-ga10x` EFI is byte-identical with and without these changes. The complete bare-metal `GA102 -> AD102` delta, each item found by a failing boot on a real RTX 4090:
+
+| # | Symptom on AD102 with the GA102 value | Change |
+|---|---|---|
+| 1 | `BooterLoad failed` | Use NVIDIA's `BooterLoadUcode_AD102` / `GspRmBoot_AD102` bindata (`GSP_CHIP := AD102`). |
+| 2 | SEC2 stops with `MB0=0xB` | Take signatures from the `.fwsignature_ad10x` section of the same `gsp_ga10x.bin`. |
+| 3 | `RPC_ALLOC` returns `NV_ERR_NOT_SUPPORTED` (`0x56`) | Compute `0xC7C0 -> 0xC9C0`, **and 3D `0xC797 -> 0xC997`** (`ADA_A`, needed for the golden GR context); QMD DW51 `0x86 -> 0x89`. |
+| 4 | GR context buffer mapping fails (`gmmu_map` overlap) | `ATTRIBUTE_CB` is `0x2201200` bytes (~34 MiB): advance the buffer VA by the mapped size instead of a fixed 16 MiB, and grow `m2_grctx_mem` from 24 MiB to 64 MiB. |
+| 5 | First GR method never completes; FECS `CTXSW_MAILBOX(0)=2`, `MAILBOX(6)=0x15`, no GSP event | Promote `MAIN` as kernel RM does: `ALIGN_UP(size, 4K) + 64 * 4K` per-subcontext headers. |
+
+Unchanged: `0xC56F`, `0xC7B5`, QMD v03_00, `gsp_ga10x.bin`, GMMU v2, the doorbell, and the whole SM86 kernel pack.
+
+Not yet done: other AD10x SKUs (4080 Super `2702`, 4080 `2704`, 4070 Ti `2782`, L40S `26B9`, L40 `26B5`, RTX 6000 Ada `26B1`) are untested on bare metal and are not in the PCI table; console/HUD/`/health` strings still say "RTX 3090 GA102" in places.

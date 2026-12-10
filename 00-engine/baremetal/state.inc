@@ -183,7 +183,12 @@ m2_code_buf:    resb 65536
 reserve_align 4096
 m2_lmem_buf:    resb 65536
 reserve_align 4096
-m2_grctx_mem:   resb 24*1024*1024
+%ifdef GPU_TARGET_AD10X
+M2_GRCTX_MEM_BYTES equ 64*1024*1024     ; AD102 GR ctx buffers total ~41 MiB (ATTRIBUTE_CB alone ~34 MiB)
+%else
+M2_GRCTX_MEM_BYTES equ 24*1024*1024
+%endif
+m2_grctx_mem:   resb M2_GRCTX_MEM_BYTES
 ; --- UI & M3 Bare-Metal Qwen3-0.6B Q8_0 Inference State ---
 background:     resd 1
 scroll_top:     resd 1

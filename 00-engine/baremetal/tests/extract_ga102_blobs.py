@@ -32,9 +32,10 @@ def emit_bytes(f, label: str, data: bytes, align: int = 4096) -> None:
 def main() -> None:
     nv = pathlib.Path(sys.argv[1])
     out_path = pathlib.Path(sys.argv[2])
+    chip = sys.argv[3] if len(sys.argv) > 3 else "GA102"  # bindata chip suffix: GA102 (Ampere) or AD102 (Ada)
 
-    bl = extract_arrays(nv / "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterLoadUcode_GA102.c")
-    rb = extract_arrays(nv / "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c")
+    bl = extract_arrays(nv / f"src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterLoadUcode_{chip}.c")
+    rb = extract_arrays(nv / f"src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_{chip}.c")
 
     bl_img = next(v for k, v in bl.items() if k.endswith("BINDATA_LABEL_IMAGE_PROD"))
     bl_hdr = next(v for k, v in bl.items() if k.endswith("BINDATA_LABEL_HEADER_PROD"))
@@ -52,7 +53,7 @@ def main() -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w") as f:
-        f.write("; Auto-generated from NVIDIA MIT-licensed R610 GA102 bindata\n")
+        f.write(f"; Auto-generated from NVIDIA MIT-licensed R610 {chip} bindata\n")
         f.write(f"BOOTER_LOAD_SIZE equ {len(bl_img)}\n")
         f.write(f"BOOTER_LOAD_CODE_OFF equ {hdr[5]}\n")
         f.write(f"BOOTER_LOAD_IMEM_SIZE equ {hdr[6]}\n")
@@ -72,7 +73,7 @@ def main() -> None:
         emit_bytes(f, "ga102_booter_load_img", bl_img, 4096)
         emit_bytes(f, "ga102_booter_load_sigs", bl_sig, 16)
         emit_bytes(f, "ga102_gsp_rm_boot_img", rb_img, 4096)
-    print(f"Wrote {out_path}: BooterLoad={len(bl_img)}B, Sigs={len(bl_sig)}B, GspRmBoot={len(rb_img)}B")
+    print(f"Wrote {out_path} ({chip}): BooterLoad={len(bl_img)}B, Sigs={len(bl_sig)}B, GspRmBoot={len(rb_img)}B")
 
 
 if __name__ == "__main__":

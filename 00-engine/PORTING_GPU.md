@@ -71,7 +71,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
   - Compute class changes `0xC7C0` (`AMPERE_COMPUTE_B`) → `0xC9C0` (`ADA_COMPUTE_A`).
   - Copy class stays `0xC7B5` (`AMPERE_DMA_COPY_B`) — `0xC8B5` (`HOPPER_DMA_COPY_A`) is Hopper-only and rejected on Ada with `NV_ERR_NOT_SUPPORTED` (`0x56`).
   - QMD stays **QMD v03_00** (256 B, `QMD_MAJOR_VERSION=3`, zero offset changes) with DW51 `SASS_VERSION` `0x86` → `0x89` — QMD v04_00 (512 B) is Hopper-only (`0xCBC0`).
-- **Boot & GSP (Bare-Metal UEFI):** Shares the exact same VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 `gsp_ga10x.bin` → Ampere/Ada GMMU v2 flow as `nvidia_ga10x`. Remaining bare-metal delta is adding AD10x PCI IDs and switching compute class `0xC9C0` + DW51 `0x89` in `baremetal/drivers/nvidia_ad10x/`.
+- **Boot & GSP (Bare-Metal UEFI):** Verified on RTX 4090 (`10de:2684`) with `TARGET=nvidia-ad10x`. Shares the VBIOS `FWSEC-FRTS` → SEC2 `BooterLoad` → R610 `gsp_ga10x.bin` → GMMU v2 flow and sources of `nvidia_ga10x`; the five-item delta (AD102 booter bindata, `.fwsignature_ad10x`, `0xC9C0`/`0xC997` + DW51 `0x89`, GR context buffer sizes, `MAIN` promote size) is listed in [`PORTING_SM89.md`](PORTING_SM89.md) §4.
 - **ISA (`SM89`):** 100% binary-compatible with all 158 existing `SM86` kernels (verified 0 errors via `nvdisasm -b SM89`).
 
 ### NVIDIA Blackwell (`SM120` — RTX 5090 / 5080)

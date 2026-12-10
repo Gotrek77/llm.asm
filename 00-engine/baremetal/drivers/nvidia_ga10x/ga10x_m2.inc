@@ -12,7 +12,15 @@
 %define M2_KEPLER_CHANNEL_GROUP_A       0x0000a06c
 %define M2_FERMI_CONTEXT_SHARE_A        0x00009067
 %define M2_AMPERE_CHANNEL_GPFIFO_A      0x0000c56f
-%define M2_AMPERE_COMPUTE_B             0x0000c7c0
+%ifdef GPU_TARGET_AD10X
+%define M2_COMPUTE_CLASS                0x0000c9c0  ; ADA_COMPUTE_A
+%define M2_3D_CLASS                     0x0000c997  ; ADA_A
+%define M2_QMD_SASS_VERSION             0x89
+%else
+%define M2_COMPUTE_CLASS                0x0000c7c0  ; AMPERE_COMPUTE_B
+%define M2_3D_CLASS                     0x0000c797  ; AMPERE_B
+%define M2_QMD_SASS_VERSION             0x86
+%endif
 %define M2_AMPERE_DMA_COPY_B            0x0000c7b5
 
 %define M2_CTRL_CE_MTHDBUF_SIZE         0x20802a08
@@ -78,7 +86,6 @@
 %define M2_QMD_DW5_INVALIDATE           0x20000000
 %define M2_QMD_DW11_FLAGS               0x44030000
 %define M2_QMD_REL0_FLAGS_64B           0xa0880000
-%define M2_QMD_SASS_SM86                0x86
 
 ; ----------------------------------------------------------------------------
 ; m2_zero(rdi=ptr, rcx=bytes) -> preserves rdi
@@ -691,7 +698,7 @@ m2_fill_qmd_base:
 .pf_ok:
     shl ecx,9
     or eax,ecx
-    or eax,(M2_QMD_SASS_SM86<<24)
+    or eax,(M2_QMD_SASS_VERSION<<24)
     mov [rbx+51*4],eax
 
     ; Populate cbuf0 driver windows via cbuf0_cpu_ptr (r11)
@@ -1122,7 +1129,7 @@ ga102_run_m2:
     mov edi,M2_H_CLIENT
     mov esi,M2_H_CH_COMP
     mov edx,M2_H_OBJ_COMP
-    mov ecx,M2_AMPERE_COMPUTE_B
+    mov ecx,M2_COMPUTE_CLASS
     xor r8d,r8d
     xor r9d,r9d
     call m2_rm_alloc
@@ -1132,7 +1139,7 @@ ga102_run_m2:
     mov edi,M2_H_CLIENT
     mov esi,M2_H_CH_COMP
     mov edx,0x42000009                  ; M2_H_OBJ_3D
-    mov ecx,0x0000c797                  ; AMPERE_B (3D)
+    mov ecx,M2_3D_CLASS                 ; AMPERE_B / ADA_A (3D)
     xor r8d,r8d
     xor r9d,r9d
     call m2_rm_alloc
@@ -1200,6 +1207,21 @@ ga102_run_m2:
         je %%skip
         mov rbp,rax                     ; exact size for PROMOTE_CTX (GSP computes header = size - 0x40600!)
         lea rbx,[rax+(%4)]              ; mapped size with headroom AFTER size so FECS never walks off end!
+    %ifdef GPU_TARGET_AD10X
+        %if %1 == 0
+            ; AD102 FECS fails the first GR context load (CTXSW mailbox0=2, mailbox6=0x15)
+            ; unless MAIN is promoted the way kernel RM does it:
+            ; ALIGN_UP(size, 4K) + 4K * 64 per-subcontext headers.
+            add rbp,4095
+            and rbp,-4096
+            add rbp,0x40000
+        %endif
+        lea rax,[r15+rbx+4095]
+        and rax,-4096
+        lea rcx,[m2_grctx_mem+M2_GRCTX_MEM_BYTES]
+        cmp rax,rcx
+        ja .err13                       ; GR ctx buffers exceed the coherent sysmem arena
+    %endif
         lea rdx,[rbx+4095]
         shr rdx,12                      ; num 4K pages
         ; Map zeroed coherent sysmem at r15 into GMMU v2 at r12 (aperture=2 COH_SYS, vol=1)
@@ -1230,7 +1252,13 @@ ga102_run_m2:
         lea rax,[rbx+4095]
         and rax,-4096
         add r15,rax
+    %ifdef GPU_TARGET_AD10X
+        add rax,0xffffff                ; a fixed 16 MiB stride would overlap the ~34 MiB
+        and rax,-0x1000000              ; ATTRIBUTE_CB: advance by the mapped size
+        add r12,rax                     ; rounded up to 16 MiB
+    %else
         add r12,0x1000000               ; +16 MiB stride (size-aligned for ATTRIBUTE_CB!)
+    %endif
     %%skip:
     %endmacro
 
@@ -1328,7 +1356,7 @@ ga102_run_m2:
 
     mov dword [r8+rcx*4],M2_NVM_HDR(1, M2_NVC7C0_SET_OBJECT, 1)
     inc ecx
-    mov dword [r8+rcx*4],M2_AMPERE_COMPUTE_B
+    mov dword [r8+rcx*4],M2_COMPUTE_CLASS
     inc ecx
 
     mov dword [r8+rcx*4],M2_NVM_HDR(1, M2_NVC7C0_SET_LMEM_WIN_A, 2)
