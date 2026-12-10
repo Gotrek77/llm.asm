@@ -7,6 +7,12 @@ bits 64
 default rel
 
 %include "constants.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 section .text
 

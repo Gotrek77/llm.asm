@@ -41,10 +41,11 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
-# SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
-# SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
-# FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
-#   make BUILD=build-sse2 SSE2=1 os
+# SSE2=1: x86-64 BASELINE build of Phase 1 (`make inference`) and the bare-metal OS
+# (`make os`): no AVX/AVX2/FMA/F16C/SSSE3 at all, so it runs on any x86-64 CPU (Core 2,
+# Athlon 64/Phenom, ...). Implies FAST_Q8=1 and uses shared/matmul_sse2.asm. Q8_0 only;
+# test-math / the Q4 tests (AVX2 harnesses) and Phase 3 (train) have no SSE2 build:
+#   make BUILD=build-sse2 SSE2=1 inference os
 SSE2    ?= 0
 ifeq ($(SSE2),1)
 FAST_Q8 := 1
@@ -84,7 +85,7 @@ CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 ifeq ($(FAST_Q8):$(AVX1):$(SSE2),1:0:0)
@@ -196,16 +197,25 @@ $(FAST_Q8_STAMP): | $(BUILD)
 $(CHAT_SESSIONS_STAMP): | $(BUILD)
 	rm -f $(BUILD)/.chat_sessions_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+# SSE2=1 links the SSE2 kernels (shared/matmul_sse2.asm) under the same object name
+$(BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
 
-$(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) test-math-sse2-guard
 	$(NASM) $(AFLAGS) $< -o $@
+
+# test_math.asm drives the kernels through ymm registers (fast_expf_avx2 etc.)
+.PHONY: test-math-sse2-guard
+test-math-sse2-guard:
+	@test "$(SSE2)" != 1 || { echo "test-math has no SSE2 build (its harness calls the AVX2 kernels)" >&2; exit 2; }
 
 $(TARGET): $(P1_OBJS)
 	$(LD) $(LDFLAGS) $(P1_OBJS) -o $@
@@ -310,11 +320,11 @@ os-iso: $(OS_ELF)
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
-#   SSE2=1: the Phase 2 kernel against the x86-64 SSE2 profile
+#   SSE2=1: Phase 1 + Phase 2 binaries against the x86-64 SSE2 profile
 # need-isa comes first, so a run without AVX1=1 / SSE2=1 stops before it rebuilds anything
 ifeq ($(SSE2),1)
-isa-check: need-isa $(OS_ELF)
-	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
+isa-check: need-isa $(TARGET) $(OS_ELF)
+	python3 scripts/check_isa.py --profile sse2 $(TARGET) $(OS_ELF)
 else
 isa-check: need-isa $(TARGET) $(OS_ELF)
 	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF)
@@ -349,11 +359,11 @@ $(TRAIN_TARGET): $(TRAIN_OBJS)
 
 train: $(TRAIN_TARGET)
 
-# Phase 3 has its own AVX2 + FMA kernels; an AVX1 math.o would make a mixed, untested trainer
+# Phase 3 has its own AVX2 + FMA kernels; an AVX1/SSE2 math.o would make a mixed, untested trainer
 $(TRAIN_TARGET): | avx1-guard
 .PHONY: avx1-guard
 avx1-guard:
-	@test "$(AVX1)" != 1 || { echo "Phase 3 (train) has no AVX1 build; build it without AVX1=1" >&2; exit 2; }
+	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "Phase 3 (train) has no AVX1/SSE2 build; build it without AVX1=1 / SSE2=1" >&2; exit 2; }
 
 train-check: $(TRAIN_TARGET)
 	ls -la $(TRAIN_TARGET)

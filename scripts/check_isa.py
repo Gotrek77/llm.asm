@@ -4,7 +4,7 @@
 Usage: python3 scripts/check_isa.py [--profile avx1|sse2] build/asm-llm [build/asm-llm-os.elf ...]
 
 --profile avx1 (default): the AVX1 (Sandy Bridge) build, `make AVX1=1`.
---profile sse2          : the x86-64 baseline build, `make SSE2=1 os`. Every VEX form, SSE3 and
+--profile sse2          : the x86-64 baseline build, `make SSE2=1 inference os`. Every VEX form, SSE3 and
                           later (SSSE3, SSE4.x, popcnt, crc32), XSAVE/XGETBV, BMI/ADX and
                           FMA/F16C are rejected; only SSE2 and older remain.
 

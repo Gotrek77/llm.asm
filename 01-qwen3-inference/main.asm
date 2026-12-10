@@ -10,6 +10,12 @@ default rel
 
 %include "constants.inc"
 %include "isa.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 %ifndef FAST_Q8
 %define FAST_Q8 1
@@ -60,6 +66,8 @@ _start:
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; 16-byte align stack for all calls
 
+    ; SSE2=1 needs only the x86-64 baseline (SSE2 is architectural): no check
+%if SSE2 == 0
     ; Require the build's instruction sets with YMM state enabled by the OS
     ;   default: AVX2 + FMA + F16C      AVX1=1: AVX + SSSE3 + SSE4.1
     xor     eax, eax
@@ -88,6 +96,7 @@ _start:
     test    ebx, 0x20                   ; AVX2(5)
     jz      .err_cpu
 %endif
+%endif ; SSE2 == 0
 
     ; Initialize default CLI options
     mov     qword [rel opt_model], 0
@@ -1167,6 +1176,8 @@ msg_usage:
 %else
     db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
 %endif
+%elif SSE2
+    db "asm-llm (pure x86-64 SSE2 Qwen3-0.6B Q8_0, zero libc)", 10
 %else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
 %endif

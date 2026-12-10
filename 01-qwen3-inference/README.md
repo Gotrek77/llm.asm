@@ -12,7 +12,7 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ## Prerequisites
 
-- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
+- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)), or any x86-64 CPU with `make inference SSE2=1` (see [SSE2 build](#sse2-build-for-any-x86-64-cpu-sse21)).
 - Build tools:
   ```bash
   sudo apt install nasm binutils
@@ -308,10 +308,24 @@ python3 scripts/test_math.py build/test_math   # after make test-math AVX1=1
 - `test_math.py` covers the matmul with K = 160 (one 128-byte 4-block body and one 32-byte tail) over rows 0–5 and 5–8 (the `FAST_Q8=0` 4-row body and 1-row tail), for v1 and v2 scales, in all four build modes.
 - Results do not depend on the thread count within a build. Across builds, AVX2 uses FMA (one rounding), while AVX1 rounds the product and the sum separately. With `FAST_Q8=1`, rounding can also affect the next layer's int8 activation quantization and change greedy token choices.
 - `make train AVX1=1` stops with an error: Phase 3 keeps its AVX2 + FMA kernels.
-- With `FAST_Q8=1`, AVX1 supports v4 Q4_0 projections and tied Q4_0 embeddings / LM head. Q4_K still requires AVX2; `FAST_Q8=0` and the SSE2 OS still only load v1/v2 Q8_0.
+- With `FAST_Q8=1`, AVX1 supports v4 Q4_0 projections and tied Q4_0 embeddings / LM head. Q4_K still requires AVX2; `FAST_Q8=0` and the SSE2 builds still only load v1/v2 Q8_0.
 - Both Q4_0 kernels sum each 32-value dot product exactly in int32. They multiply the weight and activation scales in fp32, then accumulate the scaled dot with FMA on AVX2 or a separate multiply and add on AVX1. Compare Q4_0 results across builds with a tolerance for rounding. Bitwise logit parity is not guaranteed.
 - `make test-q4 AVX1=1` checks Q4_0 matmul and dequantization. On Linux with QEMU user mode, build with `make AVX1=1 build/test_q4` and run `python3 scripts/test_q4.py --avx1 --runner 'qemu-x86_64 -cpu SandyBridge'`.
 - Verified under `qemu-x86_64 -cpu SandyBridge` (full Linux ELF forward pass) and `qemu-system-x86_64 -accel tcg -cpu SandyBridge -smp 2` (OS boots, all APs online, chat answers); the stock build stops there with `error: CPU lacks AVX2, FMA or F16C support` (exit 4) / `[FATAL] CPU lacks AVX2+FMA+XSAVE`. `python3 scripts/test_cpu_check.py` runs the Linux ELF's startup check of either build under `qemu-x86_64` CPU models.
+
+## SSE2 build for any x86-64 CPU (`SSE2=1`)
+
+Phase 1 can also be built from x86-64 baseline instructions only (no AVX / AVX2 / FMA / F16C / SSSE3 / SSE4), like the bare-metal OS: for Core 2, Athlon 64 / Phenom, Nehalem / Westmere, Atom / Celeron / Pentium Silver class CPUs, and VMs whose CPU model hides AVX.
+
+```bash
+make inference SSE2=1                # implies FAST_Q8=1, links shared/matmul_sse2.asm
+make isa-check SSE2=1                # Phase 1 + Phase 2 binaries against the SSE2 profile
+python3 scripts/test_cpu_check.py    # (qemu-user) the SSE2 build runs on every CPU model
+```
+
+- Reuses the SSE2 kernels of the bare-metal build (`shared/matmul_sse2.asm`, the `%if SSE2` paths of `math.asm` / `transformer.asm`); the scalar VEX code of `main.asm` / `syscalls.asm` is lowered by `shared/sse2_compat.inc`. There is no startup CPU check: SSE2 is part of x86-64.
+- Q8_0 (`.asmbin` v1 / v2) only. A v4 Q4 `.asmbin` is rejected at load time; `make test-math SSE2=1` (its harness drives the AVX2 kernels), `test-q4` and `train` stop with an error.
+- Results do not depend on the thread count or the CPU. Like the AVX1 build they are not bit-exact against the AVX2 build (see above).
 
 ## Live Generation Samples (`build/asm-llm`, `-t 32`)
 
