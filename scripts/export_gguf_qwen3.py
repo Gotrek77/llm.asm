@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import a dense Qwen3 Q8_0 GGUF into .asmbin v2, without requantizing."""
+"""Import dense Qwen3 Q8_0 or Bonsai Q1_0 GGUF weights without requantizing."""
 
 import argparse
 import math
@@ -14,7 +14,7 @@ import numpy as np
 
 from export_weights import (
     ExportError, FLAG_FP16_SCALES, FLAG_QK_NORM, FLAG_TIED_EMB, HEADER_SIZE,
-    HT_MASK, MAGIC, MAX_K, MAX_LAYERS, TOK_THINK_END, VERSION_V2, asmbin_size,
+    HT_MASK, MAGIC, MAX_K, MAX_LAYERS, TOK_THINK_END, VERSION_V2, VERSION_V4, asmbin_size,
     atomic_output, bytes_to_unicode, pack_tokenizer_blob, pad64, qwen3_projection_shapes,
 )
 
@@ -23,6 +23,7 @@ GGUF_ARRAY = 9
 GGUF_SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in
                 enumerate(("B", "b", "H", "h", "I", "i", "f", "?", None, None, "Q", "q", "d")) if fmt}
 GGML_F32 = 0
+FLAG_Q1 = 64  # HDR_FLAG_Q1 in shared/constants.inc
 READ_CHUNK = 8 << 20
 REQUIRED_TOKENS = {
     198: "Ċ", 271: "ĊĊ", 872: "user", 77091: "assistant",
@@ -144,7 +145,7 @@ def uniform_head_count(gguf, key, layers, default=None):
     return counts[0]
 
 
-def qwen3_config(gguf, max_seq_len):
+def qwen3_config(gguf, max_seq_len, *, unscaled_rope=False):
     field = gguf.field
     arch = field("general.architecture", str)
     if arch != "qwen3" or field("general.type", str, "model") != "model":
@@ -152,10 +153,13 @@ def qwen3_config(gguf, max_seq_len):
     if field("split.count", int, 1) != 1 or field("split.no", int, 0) != 0:
         raise ExportError("split GGUF files are unsupported")
     rope_scaling = "qwen3.rope.scaling."
-    if (field(rope_scaling + "type", str, "none") != "none"
-            or any(k.startswith(rope_scaling) and k != rope_scaling + "type" for k in gguf.metadata)
-            or field("qwen3.rope.scale_linear", float, 1.0) != 1.0):
-        raise ExportError("only unscaled RoPE is supported")
+    scaling = field(rope_scaling + "type", str, "none")
+    has_scaling = scaling != "none" or any(
+        k.startswith(rope_scaling) and k != rope_scaling + "type" for k in gguf.metadata)
+    ignore_yarn = scaling == "yarn" and unscaled_rope
+    linear = field("qwen3.rope.scale_linear", float, 1.0)
+    if (has_scaling and not ignore_yarn) or linear != 1.0:
+        raise ExportError("only unscaled RoPE is supported; Q1_0 YaRN files require --unscaled-rope")
     if field("qwen3.attention.sliding_window", int, 0) or field("qwen3.expert_count", int, 0):
         raise ExportError("only full attention and dense feed-forward layers are supported")
     if field("prism.hadamard", bool, False):
@@ -177,9 +181,14 @@ def qwen3_config(gguf, max_seq_len):
         raise ExportError(f"a matrix row exceeds the engine limit of {MAX_K} values")
 
     context = field("qwen3.context_length", int)
+    if ignore_yarn:
+        original = field(rope_scaling + "original_context_length", int)
+        if not 0 < original <= context:
+            raise ExportError("invalid original context length for YaRN")
+        context = original
     seq = min(context, 4096) if max_seq_len is None else max_seq_len
     if not 0 < seq <= min(context, 0xFFFFFFFF):
-        raise ExportError(f"--max-seq-len must be positive and at most the GGUF context length ({context})")
+        raise ExportError(f"--max-seq-len must be positive and at most the supported context length ({context})")
     eps = field("qwen3.attention.layer_norm_rms_epsilon", float)
     theta = field("qwen3.rope.freq_base", float, 10_000.0)
     if not all(math.isfinite(v) and v > 0 for v in (eps, theta)):
@@ -248,6 +257,8 @@ class MatrixLayout:
     block_values: int
     block_bytes: int
     pack_rows: Optional[Callable[[bytes, int, int], bytes]] = None
+    version: int = VERSION_V2
+    header_flags: int = 0
 
     def row_bytes(self, cols):
         if cols % self.block_values:
@@ -269,6 +280,7 @@ def split_q8_rows(data, rows, cols):
 
 
 Q8_0 = MatrixLayout("Q8_0", 8, 32, 34, split_q8_rows)
+Q1_0 = MatrixLayout("Q1_0", 41, 128, 18, version=VERSION_V4, header_flags=FLAG_Q1)
 
 
 @dataclass(frozen=True)
@@ -363,7 +375,7 @@ def write_tensor(out, gguf, spec):
         out.write(layout.pack_rows(data, n, cols) if layout.pack_rows else data)
 
 
-def write_asmbin_v2(out, gguf, c, tok_blob, plan):
+def write_asmbin(out, gguf, c, tok_blob, plan):
     out.write(bytes(HEADER_SIZE))
     off_tok = pad64(out)
     out.write(tok_blob)
@@ -383,14 +395,16 @@ def write_asmbin_v2(out, gguf, c, tok_blob, plan):
         off_head = pad64(out)
         write_tensor(out, gguf, plan.lm_head)
     size = pad64(out)
-    expected = asmbin_size(c, len(tok_blob))
-    if size != expected:
-        raise ExportError(f".asmbin layout size mismatch: wrote {size}, expected {expected}")
+    layout = plan.embed.matrix
+    if layout is Q8_0:
+        expected = asmbin_size(c, len(tok_blob))
+        if size != expected:
+            raise ExportError(f".asmbin layout size mismatch: wrote {size}, expected {expected}")
 
-    flags = FLAG_QK_NORM | FLAG_FP16_SCALES | (FLAG_TIED_EMB if c["tied"] else 0)
+    flags = layout.header_flags | FLAG_QK_NORM | FLAG_FP16_SCALES | (FLAG_TIED_EMB if c["tied"] else 0)
     out.seek(0)
     out.write(struct.pack(
-        "<4s9I2f4I8Q", MAGIC, VERSION_V2, c["dim"], c["hidden_dim"], c["n_layers"],
+        "<4s9I2f4I8Q", MAGIC, layout.version, c["dim"], c["hidden_dim"], c["n_layers"],
         c["n_heads"], c["n_kv_heads"], c["head_dim"], c["vocab_size"], c["max_seq_len"],
         c["rms_norm_eps"], c["rope_theta"], *EOS_IDS, HT_MASK, flags, off_tok, off_embed,
         off_layers, layer_stride, off_norm, size, off_head, 0,
@@ -398,20 +412,30 @@ def write_asmbin_v2(out, gguf, c, tok_blob, plan):
     return size
 
 
-def import_model(gguf_path, out_path, max_seq_len=None):
+def import_model(gguf_path, out_path, max_seq_len=None, *, unscaled_rope=False):
     if os.path.exists(out_path) and os.path.samefile(gguf_path, out_path):
         raise ExportError("input GGUF and output .asmbin must be different files")
     with open(gguf_path, "rb") as src:
         gguf = GGUFReader(src)
-        c = qwen3_config(gguf, max_seq_len)
-        plan = qwen3_plan(c, Q8_0)
+        input_embed = gguf.tensors.get("token_embd.weight")
+        if input_embed is None:
+            raise ExportError("missing GGUF tensor 'token_embd.weight'")
+        layout = {Q8_0.ggml_type: Q8_0, Q1_0.ggml_type: Q1_0}.get(input_embed.ggml_type)
+        if layout is None:
+            raise ExportError("token_embd.weight: expected GGML Q8_0 or Q1_0")
+        if unscaled_rope and layout is not Q1_0:
+            raise ExportError("--unscaled-rope is only supported for Q1_0 models")
+        c = qwen3_config(gguf, max_seq_len, unscaled_rope=unscaled_rope)
+        plan = qwen3_plan(c, layout)
         validate_tensors(gguf, plan)
         tok_blob = qwen3_tokenizer(gguf)
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with atomic_output(out_path) as out:
-            size = write_asmbin_v2(out, gguf, c, tok_blob, plan)
-    print(f"Wrote {out_path}: .asmbin v2 Q8_0, {size:,} bytes, "
+            size = write_asmbin(out, gguf, c, tok_blob, plan)
+    if gguf.metadata.get("qwen3.rope.scaling.type") == "yarn":
+        print("YaRN disabled by request; this file uses unscaled RoPE at the requested context")
+    print(f"Wrote {out_path}: .asmbin v{layout.version} {layout.name}, {size:,} bytes, "
           f"{c['n_layers']} layers, {c['vocab_size']} tokens, context {c['max_seq_len']}, "
           f"{'tied' if c['tied'] else 'untied'} output")
 
@@ -421,9 +445,11 @@ def main():
     parser.add_argument("--gguf", required=True, help="Local GGUF file")
     parser.add_argument("--out", required=True, help="Output .asmbin path")
     parser.add_argument("--max-seq-len", type=int, help="Context length (default: min(4096, GGUF context length))")
+    parser.add_argument("--unscaled-rope", action="store_true",
+                        help="Q1_0 only: disable YaRN and cap context at the original training length")
     args = parser.parse_args()
     try:
-        import_model(args.gguf, args.out, args.max_seq_len)
+        import_model(args.gguf, args.out, args.max_seq_len, unscaled_rope=args.unscaled_rope)
     except (ExportError, OSError, UnicodeError, OverflowError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

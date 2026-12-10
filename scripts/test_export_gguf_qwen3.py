@@ -85,21 +85,33 @@ def matrix(k, m, salt):
     return (k, m), 8, *(b"".join(seq) * (m // period) + b"".join(seq[:m % period]) for seq in (wire, split))
 
 
-def fixture_tensors():
+def q1_matrix(k, m, salt):
+    period = 7
+    rows = []
+    for row in range(period):
+        rows.append(b"".join(
+            struct.pack("<e", 0.015625 * (1 + (salt + row + block) % 7))
+            + bytes((salt * 19 + row * 53 + block * 11 + j * 3) % 256 for j in range(16))
+            for block in range(k // 128)))
+    wire = b"".join(rows) * (m // period) + b"".join(rows[:m % period])
+    return (k, m), 41, wire, wire
+
+
+def fixture_tensors(dim=64, hidden=96, make_matrix=matrix):
     tensors = {}
 
     def norm(name, n):
         payload = struct.pack(f"<{n}f", *(0.75 + (len(tensors) + j) / 128 for j in range(n)))
         tensors[name + ".weight"] = (n,), 0, payload, payload
 
-    norm("output_norm", 64)
-    tensors["token_embd.weight"] = matrix(64, VOCAB, 1)
+    norm("output_norm", dim)
+    tensors["token_embd.weight"] = make_matrix(dim, VOCAB, 1)
     for i in range(2):
-        for name, n in (("attn_norm", 64), ("ffn_norm", 64), ("attn_k_norm", 32), ("attn_q_norm", 32)):
+        for name, n in (("attn_norm", dim), ("ffn_norm", dim), ("attn_k_norm", 32), ("attn_q_norm", 32)):
             norm(f"blk.{i}.{name}", n)
-        for name, k, m in (("ffn_up", 64, 96), ("ffn_down", 96, 64), ("attn_output", 128, 64),
-                           ("attn_k", 64, 32), ("attn_v", 64, 32), ("attn_q", 64, 128), ("ffn_gate", 64, 96)):
-            tensors[f"blk.{i}.{name}.weight"] = matrix(k, m, len(tensors))
+        for name, k, m in (("ffn_up", dim, hidden), ("ffn_down", hidden, dim), ("attn_output", 128, dim),
+                           ("attn_k", dim, 32), ("attn_v", dim, 32), ("attn_q", dim, 128), ("ffn_gate", dim, hidden)):
+            tensors[f"blk.{i}.{name}.weight"] = make_matrix(k, m, len(tensors))
     return tensors
 
 
@@ -149,11 +161,12 @@ def verify_tokenizer(buf, start, end):
         assert (got_key, result, got_rank) == (key, expected, rank), (a, b)
 
 
-def verify_asmbin(path, tensors, tied):
+def verify_asmbin(path, tensors, tied, *, version, dim, hidden, seq):
     buf = path.read_bytes()
-    assert struct.unpack_from("<4s9I", buf) == (b"ASML", 2, 64, 96, 2, 4, 1, 32, VOCAB, 256 if tied else 64)
+    assert struct.unpack_from("<4s9I", buf) == (b"ASML", version, dim, hidden, 2, 4, 1, 32, VOCAB, seq)
     assert struct.unpack_from("<2f", buf, 40) == struct.unpack("<2f", struct.pack("<2f", 1e-6, 1_000_000.0))
-    assert struct.unpack_from("<4I", buf, 48) == (151645, 151643, 0x7FFFF, 7 if tied else 6)
+    flags = 6 | int(tied) | (64 if version == 4 else 0)
+    assert struct.unpack_from("<4I", buf, 48) == (151645, 151643, 0x7FFFF, flags)
     tok, emb, layers, stride, final, size, head, reserved = struct.unpack_from("<8Q", buf, 64)
     assert tok == 128 and size == len(buf) and reserved == 0
     verify_tokenizer(buf, tok, emb)
@@ -284,8 +297,9 @@ def verify_probe_limit(source):
     print("PASS bounded merge probing in a table that is not full")
 
 
-def verify_engine(engine, models, root):
+def verify_engine(engine, models, root, label):
     def infer(model, logits, *prompt):
+        logits.unlink(missing_ok=True)
         run = subprocess.run([engine, "-m", str(model), "-t", "1", "-c", "32", "-n", "1", "--print-tokens",
                               "--dump-logits", str(logits), *prompt], capture_output=True, timeout=120)
         assert run.returncode == 0, run.stderr.decode(errors="replace")
@@ -301,13 +315,51 @@ def verify_engine(engine, models, root):
     untied = infer(models[1], logits, "--raw", "--pretok", "-p", PROMPT)
     assert tied != untied, "untied output did not change logits"
     assert untied == infer(models[1], logits, "--tokens", PROMPT_IDS), "BPE and explicit IDs differ in logits"
-    print(f"PASS Phase 1 tied/untied load, prompt IDs {PROMPT_IDS}, logits match explicit IDs")
+    print(f"PASS Phase 1 {label} tied/untied load, prompt IDs {PROMPT_IDS}, logits match explicit IDs")
+
+
+def verify_q1(root, metadata, engine, *, expect_rejection):
+    fields = {**metadata, "qwen3.embedding_length": (4, 128), "qwen3.feed_forward_length": (4, 256),
+              "qwen3.rope.scaling.type": (8, "yarn"), "qwen3.rope.scaling.factor": (6, 2.0),
+              "qwen3.rope.scaling.original_context_length": (4, 128)}
+    tensors = fixture_tensors(128, 256, q1_matrix)
+    src, models = root / "q1.gguf", []
+    for tied in (True, False):
+        entries = tensors if tied else {**tensors, "output.weight": q1_matrix(128, VOCAB, 42)}
+        encode_gguf(src, fields, entries)
+        out = root / ("q1-tied.asmbin" if tied else "q1-untied.asmbin")
+        if tied:
+            for error, args in (
+                ("require --unscaled-rope", ()),
+                ("supported context length (128)", ("--unscaled-rope", "--max-seq-len", "129")),
+            ):
+                result = convert(src, out, *args)
+                assert result.returncode == 2 and error in result.stderr and not out.exists(), result
+        override = () if tied else ("--max-seq-len", "64")
+        result = convert(src, out, "--unscaled-rope", *override)
+        assert result.returncode == 0 and "YaRN disabled by request" in result.stdout, result
+        verify_asmbin(out, entries, tied, version=4, dim=128, hidden=256, seq=128 if tied else 64)
+        models.append(out)
+    print("PASS Q1_0 tied/untied, packed rows unchanged, YaRN rejects unless opted out, context capped at 128")
+    if engine and expect_rejection:
+        diagnostic = b"error: Q1_0 requires the Linux AVX2 FAST_Q8=1 build"
+        for model in models:
+            run = subprocess.run([engine, "-m", str(model), "-t", "1", "-c", "32", "-n", "1",
+                                  "--tokens", PROMPT_IDS], capture_output=True, timeout=30)
+            assert run.returncode == 2 and diagnostic in run.stderr.splitlines(), run
+        print("PASS Phase 1 Q1_0 tied/untied rejected by this build")
+    elif engine:
+        verify_engine(engine, models, root, "Q1_0")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", help="Phase 1 executable (or a QEMU launcher)")
+    parser.add_argument("--expect-q1-rejection", action="store_true",
+                        help="expect the engine to reject Q1_0 as unsupported")
     args = parser.parse_args()
+    if args.expect_q1_rejection and not args.engine:
+        parser.error("--expect-q1-rejection requires --engine")
     engine = str(Path(args.engine).resolve()) if args.engine else None
     with tempfile.TemporaryDirectory(prefix="qwen3-gguf-") as temp:
         root = Path(temp)
@@ -321,15 +373,16 @@ def main():
             encode_gguf(src, metadata, entries)
             result = convert(src, out, *(() if tied else ("--max-seq-len", "64")))
             assert result.returncode == 0, result.stderr
-            verify_asmbin(out, entries, tied)
+            verify_asmbin(out, entries, tied, version=2, dim=64, hidden=96, seq=256 if tied else 64)
             print(f"PASS {label}: every tensor byte, header, byte alphabet, decoded pieces and BPE merges")
             models.append(out)
         verify_metadata_variants(root, metadata, tensors, models[0])
         verify_exit_paths(root, src)
         verify_probe_limit(src)
         verify_refusals(root, metadata, tensors)
+        verify_q1(root, metadata, engine, expect_rejection=args.expect_q1_rejection)
         if engine:
-            verify_engine(engine, models, root)
+            verify_engine(engine, models, root, "Q8_0")
         else:
             print("SKIP Phase 1 load (pass --engine)")
 

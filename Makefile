@@ -87,6 +87,12 @@ SHARED_DIR := shared
 AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
+ifeq ($(FAST_Q8):$(AVX1):$(SSE2),1:0:0)
+AFLAGS += -DQ1_CPU
+GGUF_Q1_CHECK_ARGS :=
+else
+GGUF_Q1_CHECK_ARGS := --expect-q1-rejection
+endif
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
@@ -366,7 +372,7 @@ qwen3-8b-check:
 export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
 	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
-	python3 scripts/test_export_gguf_qwen3.py --engine $(TARGET)
+	python3 scripts/test_export_gguf_qwen3.py --engine $(TARGET) $(GGUF_Q1_CHECK_ARGS)
 
 # --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
 # without it) and the default against plain BPE, on a fabricated model.

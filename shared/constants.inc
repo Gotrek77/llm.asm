@@ -54,7 +54,7 @@
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
 %define ASMBIN_VERSION_V3   3           ; reserved for Qwen3.5; rejected by the Qwen3 kernel
-%define ASMBIN_VERSION_V4   4           ; v2 + Q4_0 / Q4_K tensors (see HDR_FLAG_Q4_*)
+%define ASMBIN_VERSION_V4   4           ; v2 + Q4_0 / Q4_K or Q1_0 tensors
 %endif
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
@@ -63,6 +63,7 @@
 %define HDR_FLAG_Q4_LAYERS  8           ; v4: the 7 per-layer projections are Q4_0 / Q4_K
 %define HDR_FLAG_Q4_EMBED   16          ; v4: tied embedding / LM head is Q4_0
 %define HDR_FLAG_Q4K        32          ; v4: the Q4 layer projections use the Q4_K layout
+%define HDR_FLAG_Q1         64          ; v4: all matrices use packed native Q1_0
 %endif
 
 %define HDR_MAGIC           0
@@ -87,17 +88,32 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
-; Offset 112 (v1/v2/v4): u64 offset of an untied Q8_0 lm_head [vocab, dim], same
-; row layout as the embedding; 0 when the LM head is tied to embed_tokens
+; Offset 112 (v1/v2/v4): u64 offset of an untied lm_head [vocab, dim], same row
+; layout as the embedding (Q8_0 or Q1_0); 0 when the LM head is tied to embed_tokens
 ; (HDR_FLAG_TIED_EMB). Offset 120 is HDR_Q4_MASK (.asmbin v4); v3 is
 ; reserved for Qwen3.5.
 %define HDR_OFF_LM_HEAD     112
 %ifndef QWEN35
 %define HDR_Q4_MASK         120         ; v4 u32: bit i = projection i (q,k,v,o,gate,up,down)
                                         ; is Q4_0 / Q4_K; 0 = all seven (if HDR_FLAG_Q4_LAYERS)
+                                        ; must be 0 for Q1_0
                                         ; bytes 124..127 reserved
 %endif
 %define ASMBIN_HEADER_BYTES 128
+
+%ifdef Q1_CPU
+%define WTYPE_Q1_0          3
+%define Q1_BLOCK_SHIFT      7
+%define Q1_BLOCK_WEIGHTS    (1 << Q1_BLOCK_SHIFT)
+%define Q1_BLOCK_BYTES      (2 + Q1_BLOCK_WEIGHTS / 8)
+
+; Replace K (multiple of 128) in a register with its packed row size.
+%macro Q1_ROW_BYTES 1
+    shr     %1, Q1_BLOCK_SHIFT
+    imul    %1, Q1_BLOCK_BYTES
+%endmacro
+%endif
+
 %ifdef QWEN35
 %define ASMBIN_V3_HEADER_BYTES 256
 ; 112..127 reserved. v3 extension:
@@ -259,7 +275,7 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_LMHEAD_PTR      376         ; Q8_0 [vocab, dim] logits weights (embed if tied)
+%define CTX_LMHEAD_PTR      376         ; [vocab, dim] logits weights (embed if tied)
 %ifdef QWEN35
 ; --- Qwen3.5 additions (relocated arena pointers first, 4 entries) ---
 %define CTX_BUF_DN_STATE    384         ; DeltaNet S [n_lin][H][128][128] f32 (zeroed at pos 0)
@@ -306,6 +322,7 @@
 %define Q4C_ALL             15
 %define CTX_Q4_EMBED        388         ; uint32: 1 = tied embedding / LM head is Q4_0
 %define CTX_Q4_TYPE         392         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
+%define CTX_Q1_TYPE         396         ; uint32: WTYPE_Q1_0 for every matrix, else 0
 ; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each)
 %define CTX_BB_X            400         ; [B][dim]           residual stream
 %define CTX_BB_XB           408         ; [B][dim]           normed input / matmul out
