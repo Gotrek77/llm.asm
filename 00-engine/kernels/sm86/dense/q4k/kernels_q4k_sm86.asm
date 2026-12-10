@@ -82,6 +82,12 @@ global k_matvec_q4_k_indexed
 global k_matvec_q6_k_indexed
 global k_gemm_q4_k_hmma_sm86
 global k_gemm_q6_k_hmma_sm86
+%ifdef SASS_SM120
+%ifdef KERNELS_Q4K_EMBEDDED
+global k_gemm_q4_k_hmma_sk
+global k_gemm_q6_k_hmma_sk
+%endif
+%endif
 
 ; Pad current position up to next 256-byte boundary with valid SM86 NOPs
 %macro S_Q4K_PAD_256 0

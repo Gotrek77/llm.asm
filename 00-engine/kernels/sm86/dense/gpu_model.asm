@@ -18,6 +18,9 @@ extern k_matvec_q4_k, k_matvec_q4_k_4w, k_matvec_swiglu_q4_k
 extern k_matvec_q6_k, k_matvec_q6_k_4w
 extern k_gemm_q4_k_hmma_sm86, k_gemm_q6_k_hmma_sm86
 extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
+%ifdef SASS_SM120
+extern k_gemm_q4_k_hmma_sk, k_gemm_q6_k_hmma_sk
+%endif
 extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
@@ -30,6 +33,7 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
+%define GPU_ALLOC_SYS_WC    64
 %ifdef SASS_SM120
 ; Split-KV decode attention (k_fused_qk_rope_gqa*_f16): gpu_forward picks
 ; splits per token, the largest power of two <= 8 with heads * splits <=
@@ -49,6 +53,21 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define ATT_SPLIT_BYTES     0x22000
 %define ATT_MAX_QMDS        256
 %define ATT_QMD5_GRID_OFF   156     ; v05 GRID_WIDTH, bit 1248 (qmd_v5_table.inc)
+; Split-K prefill GEMMs: a GEMM whose tiles at a full MAX_PREFILL_CHUNK batch
+; leave SMs idle splits K, as long as tiles * splits still run in one wave on
+; the RTX 5090's SPLITK_SMS SMs. Partials go to sk_part_va (SPLITK_MAX x
+; MAX_PREFILL_CHUNK x SK_MAX_COLS floats at most), the per-tile arrival
+; counters (tile = bm * 8 + bn) to sk_ctr_va. splitk_scratch allocates both
+; when bake_bp_gemm first splits a GEMM; without them every GEMM runs unsplit.
+%define SPLITK_SMS          170
+%define SPLITK_MAX          2
+%define SPLITK_MIN_ITERS    4       ; Q8_0: BK=64 steps per split at least
+%define SPLITK_KQ_MIN_SB    2       ; Q4_K/Q6_K: super-blocks per split at least
+%define SK_CTR_BYTES        0x4000
+; Widest output bake_bp_gemm can split: the K-quant test (64x64 tiles at a full
+; chunk, doubled, within three CTAs per SM) passes M / 64 <= 31; the Q8_0 test
+; (64x128 tiles, one wave) passes M / 64 <= 21.
+%define SK_MAX_COLS (((SPLITK_SMS * 3) / (2 * MAX_PREFILL_CHUNK / 64) + 1) * 64)
 %endif
 
 ; --- Shared symbols (tokenizer.asm, math.asm, syscalls.asm) ---
@@ -95,6 +114,9 @@ extern k_quant_q8_batch
 extern k_swiglu_quant_q8_batch
 extern k_gemm_imma_q8_0
 extern k_gemm_imma_64x128_q8_0
+%ifdef SASS_SM120
+extern k_gemm_imma_64x128_sk_q8_0
+%endif
 extern k_gemm_imma_16x16_sk4_q8_0
 extern k_qk_norm_rope_kv_batch_bias, k_qk_norm_rope_kv_batch_bias_f16
 extern k_qk_norm_rope_kv_batch, k_qk_norm_rope_kv_batch_f16
@@ -170,6 +192,14 @@ extern k_copy_last_x
 
 %define MAX_PREFILL_CHUNK   512
 %define BATCH_PREFETCH_BYTES 16384
+%ifdef SASS_SM120
+%if ((SPLITK_SMS) / (2 * MAX_PREFILL_CHUNK / 128) + 1) * 64 > SK_MAX_COLS
+%error "SK_MAX_COLS must cover the Q8_0 split test"
+%endif
+%if (SK_MAX_COLS / 64) * (MAX_PREFILL_CHUNK / 64) * 4 > SK_CTR_BYTES
+%error "SK_CTR_BYTES must hold one counter per split tile"
+%endif
+%endif
 %define QCLASS_Q8           0
 %define QCLASS_Q4K          1
 %define QCLASS_Q6K          2
@@ -207,6 +237,12 @@ att_splits: resd 1          ; most KV splits per head for k_fused_qk_rope_gqa*_f
 att_grid_splits: resd 1     ; splits the attention QMD grids hold now
 att_pb_pref_dw: resd 1      ; dwords in the SKED-invalidating twin of pb_prefill (at +64)
 att_pb_dec_dw: resd 1       ; dwords in the SKED-invalidating twin of pb_decode (at +64)
+slot_mirror: resq 1         ; VRAM copy of the QMD slots that chain QMDs take cbuf0 from
+sk_part_va: resq 1          ; split-K prefill GEMM partials (0 = none)
+sk_ctr_va: resq 1           ; split-K prefill GEMM tile counters
+sk_tried: resd 1            ; splitk_scratch has run
+global pp_serial
+pp_serial: resd 1           ; main.asm --pp-serial: no batched prefill
 %endif
 gqa_group: resd 1
 gqa_pair: resd 1
@@ -551,6 +587,22 @@ bake_packed_chain:
 %endif
     mov     ecx, 32
     rep     movsq                       ; copy 256B QMD; rdi now points at next packed child
+%ifdef SASS_SM120
+    ; cbuf0 (dw32, dw33[16:0]) -> the same offset in the VRAM slot mirror
+    mov     eax, [rdi - QMD_SIZE + 33*4]
+    and     eax, 0x1ffff
+    shl     rax, 32
+    mov     ecx, [rdi - QMD_SIZE + 32*4]
+    or      rax, rcx
+    sub     rax, [rel g_gmod + GMOD_QMDS_VA]
+    add     rax, [rel slot_mirror]
+    mov     [rdi - QMD_SIZE + 32*4], eax
+    shr     rax, 32
+    mov     ecx, [rdi - QMD_SIZE + 33*4]
+    and     ecx, ~0x1ffff
+    or      ecx, eax
+    mov     [rdi - QMD_SIZE + 33*4], ecx
+%endif
     add     rsi, QMD_SLOT_BYTES - QMD_SIZE
     dec     edx
     jz      .tail
@@ -973,6 +1025,70 @@ bake_decode_matvec:
     pop     rbx
     ret
 
+%ifdef SASS_SM120
+; ----------------------------------------------------------------------------
+; Internal helper: splitk_scratch() -> rax = split-K partials VA, or 0 when the
+; GEMM must bake unsplit. The first call allocates the partials (SPLITK_MAX x
+; MAX_PREFILL_CHUNK x min(dim, SK_MAX_COLS) floats) and the tile counters in
+; one VRAM buffer and zeroes the counters. It allocates nothing under
+; --pp-serial or for a model gpu_prefill_batch runs serially, and a failed
+; allocation leaves every split-K GEMM unsplit. -DSPLITK_FORCE_ALLOC_FAIL
+; fails it on purpose (test build; make clean after).
+; ----------------------------------------------------------------------------
+splitk_scratch:
+    mov     rax, [rel sk_part_va]
+    test    rax, rax
+    jnz     .ret
+    cmp     dword [rel sk_tried], 0
+    jne     .ret                        ; tried and failed: rax = 0
+    mov     dword [rel sk_tried], 1
+    cmp     dword [rel pp_serial], 0
+    jne     .ret
+    mov     rcx, [rel g_ctx + CTX_DIM]
+    or      rcx, [rel g_ctx + CTX_HIDDEN_DIM]
+    test    ecx, 128                    ; gpu_prefill_batch's serial shape
+    jnz     .ret
+    push    rbx
+    push    r12
+    push    r13
+    mov     rax, [rel g_ctx + CTX_DIM]
+    add     rax, 63
+    and     rax, -64
+    mov     ecx, SK_MAX_COLS
+    cmp     rax, rcx
+    cmova   rax, rcx
+    imul    r12, rax, SPLITK_MAX * MAX_PREFILL_CHUNK * 4    ; partial bytes
+    lea     rdi, [r12 + SK_CTR_BYTES]
+    xor     esi, esi
+%ifdef SPLITK_FORCE_ALLOC_FAIL
+    xor     eax, eax
+%else
+    call    gpu_alloc
+%endif
+    test    rax, rax
+    jz      .pop_ret
+    mov     rbx, rax
+    lea     r13, [rax + r12]            ; counters after the partials
+    mov     rdi, [rel g_gmod + GMOD_STAGE_VA]
+    mov     ecx, SK_CTR_BYTES / 8
+    xor     eax, eax
+    rep     stosq
+    sfence
+    mov     rdi, r13
+    mov     rsi, [rel g_gmod + GMOD_STAGE_VA]
+    mov     edx, SK_CTR_BYTES
+    call    gpu_dma_copy
+    mov     [rel sk_ctr_va], r13
+    mov     [rel sk_part_va], rbx
+    mov     rax, rbx
+.pop_ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; Internal helper: bake_bp_gemm(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
 ; Uses globals: arg_stride, arg_add, arg_ldy, arg_qc.
@@ -1024,9 +1140,51 @@ bake_bp_gemm:
     mov     eax, [rel arg_add]
     mov     [rdx + 0x194], eax
 
+%ifdef SASS_SM120
+    ; Split-K (k_gemm_imma_64x128_sk_q8_0, two splits) for an output no wider
+    ; than dim whose 64x128 tiles at a full chunk, doubled, still fit on the
+    ; SMs, with an even number of BK=64 steps and >= SPLITK_MIN_ITERS per
+    ; split. The patch carries the split count.
+    xor     r10d, r10d                  ; splits (0 = never split)
+    mov     rax, [rel g_ctx + CTX_DIM]
+    cmp     r15, rax
+    ja      .q8_sk_done
+    mov     eax, r15d
+    shr     eax, 6
+    imul    eax, 2 * MAX_PREFILL_CHUNK / 128    ; 64x128 tiles at a full chunk, x 2
+    cmp     eax, SPLITK_SMS
+    ja      .q8_sk_done
+    mov     r9d, [rsp]
+    shr     r9d, 6                      ; BK=64 steps
+    test    r9d, 1
+    jnz     .q8_sk_done
+    cmp     r9d, 2 * SPLITK_MIN_ITERS
+    jb      .q8_sk_done
+    push    rdx
+    push    r9
+    call    splitk_scratch
+    pop     r9
+    pop     rdx
+    xor     r10d, r10d
+    test    rax, rax
+    jz      .q8_sk_done                 ; no scratch: unsplit
+    mov     r10d, 2
+    shr     r9d, 1
+    mov     [rdx + 0x198], r9d          ; BK=64 steps per split
+    mov     dword [rdx + 0x19c], 1      ; splits - 1
+    mov     rax, [rel sk_part_va]
+    mov     [rdx + 0x1a0], rax
+    mov     rax, [rel sk_ctr_va]
+    mov     [rdx + 0x1a8], rax
+.q8_sk_done:
+%endif
     mov     edi, [rsp + 8]
     mov     esi, BP_PATCH_GEMM_Q8
+%ifdef SASS_SM120
+    mov     edx, r10d
+%else
     xor     edx, edx
+%endif
     mov     ecx, r15d
     mov     r8d, [rsp]
     call    record_bp_patch
@@ -1063,9 +1221,53 @@ bake_bp_gemm:
     mov     [rdx + 0x190], eax          ; ldY (0 -> M)
     mov     dword [rdx + 0x194], 1
 
+%ifdef SASS_SM120
+    ; Split-K (k_gemm_q{4,6}_k_hmma_sk, two splits) for an output no wider
+    ; than dim whose 64x64 tiles at a full chunk, doubled, still run in one
+    ; wave (three CTAs per SM), with an even number of super-blocks and >=
+    ; SPLITK_KQ_MIN_SB per split. Three splits on Qwen3-0.6B's down projection
+    ; measured slower than two. The splits go in the patch flags' high byte.
+    xor     r10d, r10d                  ; splits (0 = never split)
+    mov     rax, [rel g_ctx + CTX_DIM]
+    cmp     r15, rax
+    ja      .kq_sk_done
+    mov     eax, r15d
+    shr     eax, 6
+    imul    eax, 2 * MAX_PREFILL_CHUNK / 64     ; 64x64 tiles at a full chunk, x 2
+    cmp     eax, SPLITK_SMS * 3
+    ja      .kq_sk_done
+    mov     eax, [rsp]
+    shr     eax, 8                      ; super-blocks
+    test    eax, 1
+    jnz     .kq_sk_done
+    cmp     eax, 2 * SPLITK_KQ_MIN_SB
+    jb      .kq_sk_done
+    push    rdx
+    push    rax
+    call    splitk_scratch
+    mov     rcx, rax
+    pop     rax
+    pop     rdx
+    xor     r10d, r10d
+    test    rcx, rcx
+    jz      .kq_sk_done                 ; no scratch: unsplit
+    mov     r10d, 2
+    shr     eax, 1
+    mov     [rdx + 0x198], eax          ; super-blocks per split
+    mov     dword [rdx + 0x19c], 1      ; splits - 1
+    mov     rax, [rel sk_part_va]
+    mov     [rdx + 0x1a0], rax
+    mov     rax, [rel sk_ctr_va]
+    mov     [rdx + 0x1a8], rax
+.kq_sk_done:
+%endif
     mov     edi, [rsp + 8]
     mov     esi, BP_PATCH_GEMM_KQUANT
     mov     edx, [rel arg_qc]
+%ifdef SASS_SM120
+    shl     r10d, 8
+    or      edx, r10d
+%endif
     mov     ecx, r15d
     mov     r8d, [rsp]
     call    record_bp_patch
@@ -1853,11 +2055,11 @@ gpu_model_init:
     imul    r13, [rbx + CTX_N_LAYERS], 18
     add     r13, 8
     lea     rdi,[r12+r13]
+%ifdef SASS_SM120
+    mov     eax,1024                    ; slot only: chains and shadows are separate below
+%else
     mov     eax,1536                    ; slot plus two packed chain copies
-    cmp     byte [rel g_gpu + GPU_SASS_VERSION], QMD_SASS_SM120
-    jne     .ctrl_size
-    add     eax,1024                    ; plus two 512B v05 shadow copies (Blackwell)
-.ctrl_size:
+%endif
     imul    rdi,rax
     add     rdi,8192
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
@@ -1890,6 +2092,21 @@ gpu_model_init:
     add     rcx,rax
     shl     r12,8
     shl     r13,8
+%ifdef SASS_SM120
+    ; Blackwell launches the v05 shadows, so the packed v03 chains are host-side
+    ; staging that gpu_prefill_batch patches and converts on every chunk. In
+    ; uncached sysmem that took 0.7 ms per Qwen3-0.6B chunk. The v03 chains now
+    ; sit in cached memory, and the shadows the GPU reads are written through a
+    ; write-combined mapping (submits fence first). Both keep the GPU VA = CPU
+    ; VA mapping that gpu_qmd_to_v5's DEPENDENT_QMD0 offset relies on.
+    lea     rdi,[r12+r13]
+    add     rdi,rdi                     ; four v03 chains
+    mov     rsi,(GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED)
+    call    gpu_alloc
+    test    rax,rax
+    jz      .err_alloc
+    mov     rcx,rax
+%endif
     mov     [rbp+GMOD_CHAIN_PREF_VA],rcx
     add     rcx,r12
     mov     [rbp+GMOD_CHAIN_DEC_VA],rcx
@@ -1898,7 +2115,46 @@ gpu_model_init:
     add     rcx,r13
     mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
     add     rcx,r13
+%ifdef SASS_SM120
+    lea     rdi,[r12+r13]
+    shl     rdi,2                       ; four shadows at a 512 B stride
+    mov     rsi,(GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_SYS_WC)
+    call    gpu_alloc
+    test    rax,rax
+    jz      .err_alloc
+    mov     rcx,rax
+%endif
     mov     [rbp+GMOD_CHAIN5_VA],rcx
+%ifdef SASS_SM120
+    ; Kernels load state (token, pos, batch size, start_pos) from every warp.
+    ; In uncached sysmem each of those loads crosses PCIe: k_rmsnorm_quant_q8_batch
+    ; spent 11 of its 13 us on the batch_B load at Qwen3-0.6B pp512. On SM120 the
+    ; state block lives in VRAM behind a write-combined BAR1 mapping. The host
+    ; writes it before each submit (sfence first) and reads the argmax at +8 once
+    ; per call. Semaphores, tail flag and pushbuffers stay in SYS_CTRL.
+    mov     edi, 4096
+    mov     esi, GPU_ALLOC_CPU | GPU_ALLOC_WC
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rbp + GMOD_STATE_VA], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, 4096 / 8
+    rep     stosq
+    sfence
+    ; Constant bank 0 sits in each QMD slot, also uncached sysmem: one c[0x0]
+    ; read cost k_rmsnorm_quant_q8_batch 5.4 us per call. The chain QMDs take
+    ; cbuf0 from a VRAM copy of the slots instead (bake_packed_chain), filled
+    ; once the bake has written every cbuf.
+    lea     rdi, [r12 + r13]
+    shl     rdi, 2                      ; (r12 + r13) slots of 1024 B
+    mov     esi, GPU_ALLOC_CPU | GPU_ALLOC_WC
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rel slot_mirror], rax
+%endif
 
     ; ========================================================================
     ; Resolve embedding & LM-head quant classes and row strides
@@ -3433,6 +3689,23 @@ gpu_model_init:
     call    build_pushbuf_sked
     mov     [rbp + GMOD_PB_BPL_DW], eax
 
+%ifdef SASS_SM120
+    ; Every cbuf is final: copy the slots into the VRAM mirror the chains use.
+    mov     rsi, [rbp + GMOD_QMDS_VA]
+    mov     rdi, [rel slot_mirror]
+    imul    ecx, [rbx + CTX_N_LAYERS], 32
+    add     ecx, 16                     ; slots, as allocated in gpu_model_init
+    shl     ecx, 5                      ; 32-byte moves per 1024 B slot
+.slot_mirror_lp:
+    vmovdqu ymm0, [rsi]
+    vmovdqu [rdi], ymm0
+    add     rsi, 32
+    add     rdi, 32
+    dec     ecx
+    jnz     .slot_mirror_lp
+    vzeroupper
+    sfence
+%endif
     ; Flush GPU instruction, constant, and global caches ONCE after uploading code + cbufs
     mov     r8, [rbp + GMOD_STAGE_VA]
     mov     r9, [rbp + GMOD_SEM_VA]
@@ -3699,6 +3972,11 @@ gpu_prefill_batch:
     lea     rdi, [rel k_gemm_imma_64x128_q8_0]
     call    get_kernel_va
     mov     [rsp + 16], rax             ; va_64x128
+%ifdef SASS_SM120
+    lea     rdi, [rel k_gemm_imma_64x128_sk_q8_0]
+    call    get_kernel_va
+    mov     [rsp + 120], rax            ; va_64x128_sk
+%endif
     lea     rdi, [rel k_causal_gqa_batch]
     lea     rax, [rel k_causal_gqa_batch_f16]
     cmp     dword [kv_fp16], 0
@@ -3857,6 +4135,13 @@ gpu_prefill_batch:
     mov     r9d, 0x00800030
     cmp     qword [rsp + 56], 64
     jbe     .kq_tile
+%ifdef SASS_SM120
+    ; With the 2-register reserve (PORTING_SM120 3.3) the 64x64 tile fits three
+    ; CTAs per SM and the 64x128 tile one. On the 170-SM GB202, 64x64 is as
+    ; fast or faster for every Qwen3 GEMM shape measured except Qwen3-4B's Q+K
+    ; (640 tiles, 8% slower), and the faster choice overall.
+    jmp     .kq_tile
+%endif
     ; Keep enough independent row tiles to fill the 82-SM device.
     mov     eax, [r11 + bp_patch.m_dim]
     imul    eax, edx
@@ -3871,6 +4156,20 @@ gpu_prefill_batch:
     mov     r8d, 0x34448000
     mov     r9d, 0x01000030
 .kq_tile:
+%ifdef SASS_SM120
+    ; Splits chosen at bake (patch flags high byte); a smaller chunk has no
+    ; more tiles than a full one.
+    movzx   eax, byte [r11 + bp_patch.flags + 1]
+    mov     word [rdi + 14*4], 1
+    cmp     eax, 1
+    jbe     .kq_go
+    mov     [rdi + 14*4], ax            ; grid depth = splits
+    lea     rsi, [rel k_gemm_q4_k_hmma_sk]
+    lea     rax, [rel k_gemm_q6_k_hmma_sk]
+    cmp     byte [r11 + bp_patch.flags], QCLASS_Q6K
+    cmove   rsi, rax
+.kq_go:
+%endif
     lea     rax, [rel sass_kernels_start]
     sub     rsi, rax
     add     rsi, [rbx + GMOD_VRAM_CODE]
@@ -3902,6 +4201,9 @@ gpu_prefill_batch:
     cmp     ecx, 40
     jae     .pg8_128
 .pg8_64:
+%ifdef SASS_SM120
+    mov     word [rdi + 14*4], 1        ; grid depth (a split chunk may have set it)
+%endif
     mov     rsi, [rsp + 0]              ; va_64
     mov     edx, [rsp + 68]             ; gx = bn_64
     mov     ecx, eax
@@ -3913,6 +4215,17 @@ gpu_prefill_batch:
     jmp     .p_next
 .pg8_128:
     mov     rsi, [rsp + 16]             ; va_64x128
+%ifdef SASS_SM120
+    ; Splits chosen at bake (patch flags): every smaller chunk has no more
+    ; tiles than a full one, so tiles * splits still fit on the SMs.
+    movzx   r10d, word [r11 + bp_patch.flags]
+    mov     word [rdi + 14*4], 1
+    cmp     r10d, 1
+    jbe     .pg8_128_go
+    mov     rsi, [rsp + 120]            ; va_64x128_sk
+    mov     [rdi + 14*4], r10w          ; grid depth = splits
+.pg8_128_go:
+%endif
     mov     edx, [rsp + 72]             ; gx = bn_128
     mov     ecx, eax
     shr     ecx, 6                      ; gy = M / 64
@@ -3922,6 +4235,9 @@ gpu_prefill_batch:
     call    patch_qmd_kernel
     jmp     .p_next
 .pg8_16:
+%ifdef SASS_SM120
+    mov     word [rdi + 14*4], 1
+%endif
     mov     rsi, [rsp + 8]              ; va_16sk4
     mov     edx, eax
     shr     edx, 4                      ; gx = M / 16

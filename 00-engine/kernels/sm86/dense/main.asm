@@ -15,6 +15,9 @@ default rel
 extern sys_mmap_anon, sys_munmap
 extern gg_im_end, gg_newline, str_len
 extern kv_fp16
+%ifdef SASS_SM120
+extern pp_serial
+%endif
 extern gg_arch, gg_encode_prompt
 extern g_ctx
 extern g_gpu
@@ -355,6 +358,9 @@ _start:
 
 .set_serial:
     mov     qword [rel cfg_pp_serial], 1
+%ifdef SASS_SM120
+    mov     dword [rel pp_serial], 1    ; gpu_model_init: no split-K scratch
+%endif
     inc     rbx
     jmp     .arg_lp
 

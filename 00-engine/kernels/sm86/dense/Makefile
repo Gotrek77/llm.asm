@@ -21,7 +21,7 @@ OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/math.o
 
-.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat test-fusion FORCE
+.PHONY: all clean test-hello test-gguf-cpu test-sampling test-prefill-repeat test-fusion test-splitk FORCE
 
 all: $(BUILD)/asm-llm-gpu
 
@@ -50,7 +50,7 @@ $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categorie
 $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/main.o: main.asm chat_io.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/main.o: main.asm $(BUILD)/sass.flags chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
@@ -100,6 +100,13 @@ test-prefill-repeat: RUNS ?= 40
 test-prefill-repeat: TURNS ?= 1000
 test-prefill-repeat: $(BUILD)/asm-llm-gpu
 	./test_prefill_repeat.sh $(BUILD)/asm-llm-gpu "$(MODEL)" $(RUNS) $(TURNS)
+
+# SM120 split-K prefill GEMMs against the unsplit kernels on synthetic data (RTX 50xx), a few seconds:
+#   make test-splitk SASS_DEFINES=-DSASS_SM120 [GPU=0]
+test-splitk: $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $(BUILD)/test_splitk.o test_splitk.asm
+	$(LD) $(LDFLAGS) -o $(BUILD)/test_splitk $(BUILD)/nvrm.o $(BUILD)/kernels_sm86.o $(BUILD)/syscalls.o $(BUILD)/test_splitk.o
+	$(BUILD)/test_splitk $(GPU)
 
 clean:
 	rm -rf $(BUILD)

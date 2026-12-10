@@ -33,6 +33,7 @@ default rel
 %define GPU_ALLOC_LOW_VA    8
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
+%define GPU_ALLOC_SYS_WC    64      ; SM120: write-combined CPU view of sysmem
 
 ; --- Global GPU Context Struct (g_gpu) ---
 %define GPU_FD_CTL          0       ; int32
@@ -456,6 +457,14 @@ gpu_alloc:
     jz      .sysmem_attr_ready
     or      dword [rsp + NVMEMALLOC_ATTR], 1 << 29 ; NVOS32_ATTR_COHERENCY_CACHED
 .sysmem_attr_ready:
+%ifdef SASS_SM120
+    ; The CPU view of sysmem follows NVOS32_ATTR_COHERENCY. NVOS33_FLAGS_WC on the
+    ; map call leaves a sysmem buffer uncached (measured on the v05 shadows).
+    test    r13d, GPU_ALLOC_SYS_WC
+    jz      .sysmem_wc_ready
+    or      dword [rsp + NVMEMALLOC_ATTR], 2 << 29 ; NVOS32_ATTR_COHERENCY_WRITE_COMBINE
+.sysmem_wc_ready:
+%endif
     mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K
     mov     edi, [rbx + GPU_HDEVICE]
     mov     esi, NV01_MEMORY_SYSTEM
