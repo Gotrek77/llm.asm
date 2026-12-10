@@ -28,6 +28,12 @@ make          # builds build/zero-app-os.elf (123,352 bytes)
 make iso      # builds build/zero-app-os.iso (11.6 MB bootable GRUB2 ISO)
 ```
 
+### Model-free QEMU smoke test
+
+Run `make smoke` with Python 3 and `qemu-system-x86_64` on `PATH`. The test
+uses TCG to boot the serial console, run two frames of the built-in Snake demo,
+and shut down. It needs no model, KVM, or display.
+
 ---
 
 ## Boot in QEMU KVM (10 Seconds)

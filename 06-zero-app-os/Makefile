@@ -33,7 +33,7 @@ RAM     ?= 256M
 VNC     ?= :1
 CMDLINE ?=
 
-.PHONY: all iso iso-full check run vnc test clean
+.PHONY: all iso iso-full check run vnc test smoke clean
 
 all: $(ELF)
 
@@ -77,6 +77,9 @@ vnc: $(ELF)
 
 test: $(ELF)
 	python3 scripts/verify_qemu.py --kernel $(ELF)
+
+smoke: $(ELF)
+	python3 scripts/smoke_qemu.py --kernel $(ELF)
 
 clean:
 	rm -rf $(BUILD)
