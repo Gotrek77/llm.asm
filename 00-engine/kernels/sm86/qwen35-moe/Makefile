@@ -1,15 +1,21 @@
 BASE := ../dense
 SHARED := ../../../../shared
 BUILD := build
-ASM := nasm $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
+ASM := nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
-.PHONY: all verify clean
+.PHONY: all verify verify-sm120 clean FORCE
 all: $(BUILD)/qwen35
 clean:
 	rm -rf $(BUILD)
 $(BUILD):
 	mkdir -p $@
+# Rebuild everything that depends on the ISA when SASS_DEFINES (e.g. -DSASS_SM120) changes.
+$(BUILD)/sass.flags: FORCE | $(BUILD)
+	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
+$(BUILD)/main.o: $(BUILD)/sass.flags
+$(BUILD)/kernels.o: $(BUILD)/sass.flags
+$(BUILD)/nvrm.o: $(BUILD)/sass.flags $(BASE)/qmd_v5_table.inc
 $(BUILD)/main.o: main.asm $(wildcard *.inc) gguf_qwen35.asm $(wildcard host_*.asm) | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/q8_imma.inc: base_kernels/kernels_prefill_sm86.asm Makefile | $(BUILD)
@@ -36,3 +42,10 @@ verify: $(BUILD)/qwen35
 	python3 tests/verify_sass.py $(BUILD)/sm86.bin $(BUILD)/sm86.dis
 	! readelf -l $(BUILD)/qwen35 | grep INTERP
 	wc -c $(BUILD)/sm86.bin $(BUILD)/qwen35
+# Offline SM120 gates (no GPU): encodings against the SM86 build, fixed latencies, scoreboards.
+verify-sm120:
+	$(MAKE) BUILD=build/sm86 build/sm86/kernels.o
+	$(MAKE) BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 build/sm120/kernels.o
+	python3 -B $(BASE)/check_sm120.py encodings build/sm86/kernels.o build/sm120/kernels.o
+	python3 -B $(BASE)/check_sm120.py latency build/sm120/kernels.o
+	python3 -B $(BASE)/audit_sass.py build/sm120/kernels.o build/sm120/kernels.o --sm120
