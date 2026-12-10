@@ -97,7 +97,13 @@ set prefix=($root)/boot/grub
 configfile ($root)/boot/grub/grub.cfg
 EOF
 
-grub-mkstandalone \
+# Create standalone GRUB EFI binary with embedded grub.cfg
+GRUB_MKSTANDALONE="$(command -v grub-mkstandalone || command -v x86_64-elf-grub-mkstandalone || true)"
+if [[ ! -f "$GRUB_MKSTANDALONE" ]]; then
+    echo "error: grub_mkstandalone not found: $GRUB_MKSTANDALONE" >&2
+    exit 1
+fi
+"$GRUB_MKSTANDALONE" \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
     --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile efi_gop" \
