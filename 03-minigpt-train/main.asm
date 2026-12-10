@@ -176,6 +176,7 @@ _start:
     MATCH_VAL_STR flg_load,          [rel opt_load]
     MATCH_VAL_STR flg_resume,        [rel opt_resume]
     MATCH_VAL_STR flg_stop_after,    [rel opt_stop_after]
+    MATCH_VAL_STR flg_save_every,    [rel opt_save_every]
     MATCH_VAL_STR flg_prompt,        [rel opt_prompt]
     MATCH_VAL_STR flg_dump_debug,    [rel opt_dump_debug]
 
@@ -275,27 +276,21 @@ _start:
 .stop_args:
     mov     rsi, [rel opt_stop_after]
     test    rsi, rsi
+    jz      .periodic_args
+    cmp     byte [rel opt_save_state], 0
+    je      .err_state_args
+    call    parse_positive_step
+    jc      .err_stop
+    mov     [rel opt_stop_after], rax
+.periodic_args:
+    mov     rsi, [rel opt_save_every]
+    test    rsi, rsi
     jz      .shape_args
     cmp     byte [rel opt_save_state], 0
     je      .err_state_args
-    xor     eax, eax
-.stop_digit:
-    movzx   edx, byte [rsi]
-    inc     rsi
-    test    edx, edx
-    jz      .stop_parsed
-    sub     edx, '0'
-    cmp     edx, 9
-    ja      .err_stop
-    imul    rax, rax, 10
-    jo      .err_stop
-    add     rax, rdx
-    jo      .err_stop
-    jmp     .stop_digit
-.stop_parsed:
-    test    rax, rax
-    jz      .err_stop
-    mov     [rel opt_stop_after], rax
+    call    parse_positive_step
+    jc      .err_save_every
+    mov     [rel opt_save_every], rax
 .shape_args:
     ; Kernels need D, head_dim and FF on a positive 16-float boundary, and H dividing D
     mov     rax, [rbp + TRN_DIM]
@@ -565,6 +560,7 @@ _start:
     mov     [rel tm_train_start], rax
 
     mov     r12, [rbp + TRN_CUR_STEP]
+    mov     [rel run_start_step], r12
 .train_lp:
     cmp     r12, [rel opt_stop_after]
     jae     .train_done
@@ -624,8 +620,29 @@ _start:
     call    sys_clock_ns
     mov     [rel tm_step_end], rax
 
+    lea     r13, [r12 + 1]              ; completed optimizer updates
+    mov     [rbp + TRN_CUR_STEP], r13
+    mov     rcx, [rel opt_save_every]
+    test    rcx, rcx
+    jz      .schedule_output
+    cmp     r13, [rel opt_stop_after]
+    jae     .schedule_output           ; .chk_save writes the last step
+    mov     rax, r13
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jnz     .schedule_output
+    mov     rdi, [rel opt_save]
+    call    save_checkpoint
+    test    rax, rax
+    jns     .schedule_output
+    cmp     qword [rel tui_active], 0
+    je      .err_save
+    call    tui_finish
+    jmp     .err_save
+
+.schedule_output:
     ; Determine if we should log, eval, or sample on this step
-    lea     r13, [r12 + 1]              ; step1 = step + 1
     xor     r14d, r14d                  ; do_eval = 0
     xor     r15d, r15d                  ; do_log = 0
 
@@ -728,9 +745,7 @@ _start:
     jmp     .train_lp
 
 .train_done:
-    mov     rax, [rbp + TRN_CUR_STEP]
-    mov     [rbp + TRN_CUR_STEP], r12
-    sub     r12, rax                    ; updates in this process, for the timing summary
+    sub     r12, [rel run_start_step]    ; updates in this process, for the timing summary
     call    sys_clock_ns
     mov     [rel tm_train_end], rax
 
@@ -914,6 +929,9 @@ _start:
     jmp     .err_state
 .err_stop:
     lea     rsi, [rel msg_err_stop]
+    jmp     .err_state
+.err_save_every:
+    lea     rsi, [rel msg_err_save_every]
     jmp     .err_state
 .err_state_config:
     lea     rsi, [rel msg_err_state_config]
@@ -1236,6 +1254,30 @@ eval_val_loss:
     %1 CST_LR_MAX, TRN_LR_MAX, eax
     %1 CST_WD, TRN_WD, eax
 %endmacro
+
+; rsi = decimal string. Returns 1..INT64_MAX in rax, or CF on error.
+parse_positive_step:
+    xor     eax, eax
+.digit:
+    movzx   edx, byte [rsi]
+    inc     rsi
+    test    edx, edx
+    jz      .end
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .bad
+    imul    rax, rax, 10
+    jo      .bad
+    add     rax, rdx
+    jo      .bad
+    jmp     .digit
+.end:
+    test    rax, rax                    ; also clears CF
+    jz      .bad
+    ret
+.bad:
+    stc
+    ret
 
 ; int check_state_config(const TrainingContext *ctx)
 check_state_config:
@@ -2524,6 +2566,7 @@ flg_load:          db "--load", 0
 flg_save_state:    db "--save-state", 0
 flg_resume:        db "--resume", 0
 flg_stop_after:    db "--stop-after", 0
+flg_save_every:    db "--save-every", 0
 flg_sample_only:   db "--sample-only", 0
 flg_tui:           db "--tui", 0
 flg_plain:         db "--plain", 0
@@ -2586,9 +2629,10 @@ msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
 msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
 msg_err_dump_path: db "error: --dump-debug path is longer than 493 bytes", 10, 0
 msg_err_float:     db "error: expected a finite decimal or scientific number for ", 0
-msg_err_state_args: db "error: --stop-after needs --save-state and --save; --save-state is for training without --dump-debug", 10, 0
+msg_err_state_args: db "error: --stop-after and --save-every need --save-state and --save; --save-state is for training without --dump-debug", 10, 0
 msg_err_resume_args: db "error: --resume restores training settings; omit overrides, --load, --sample-only, and --dump-debug", 10, 0
 msg_err_stop:      db "error: stop step must be greater than completed steps and at most the planned total", 10, 0
+msg_err_save_every: db "error: --save-every needs a positive step interval", 10, 0
 msg_err_state_config: db "error: invalid shape or settings for --save-state", 10, 0
 msg_err_resume_data: db "error: dataset differs from the training checkpoint", 10, 0
 msg_err_resume_threads: db "error: could not start the checkpoint's thread count", 10, 0
@@ -2623,6 +2667,7 @@ msg_usage:
     db "  --save-state          With --save, include optimizer and training state", 10
     db "  --resume <path>       Restore training state and settings; supply the same --data", 10
     db "  --stop-after <N>      With --save-state, stop after global step N", 10
+    db "  --save-every <N>      With --save-state, save every N completed global steps", 10
     db "  --sample-only         Generate from loaded checkpoint without training", 10
     db "  --prompt <str>        Sampling prompt (supports \n escapes)", 10
     db "  --tui                 Force live ANSI/UTF-8 TUI dashboard (auto on TTY)", 10
@@ -2636,6 +2681,7 @@ opt_save:          resq 1
 opt_load:          resq 1
 opt_resume:        resq 1
 opt_stop_after:    resq 1
+opt_save_every:    resq 1
 opt_dump_debug:    resq 1
 opt_prompt:        resq 1
 opt_threads:       resq 1
@@ -2652,6 +2698,7 @@ opt_topp:          resd 1
 cur_lr:            resd 1
 val_loss_tmp:      resd 1
 tm_train_start:    resq 1
+run_start_step:    resq 1
 tm_train_end:      resq 1
 tm_step_start:     resq 1
 tm_step_end:       resq 1

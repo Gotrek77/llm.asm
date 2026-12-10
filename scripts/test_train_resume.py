@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -137,6 +138,51 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(outputs[0][1], outputs[1][1])
         self.assertTrue(outputs[0][2] == outputs[1][2], "--load restored training state")
 
+    def test_periodic_checkpoint_survives_interruption(self):
+        config = (*MODEL, "--steps", "7", "--warmup", "1")
+        _, direct = self.train("direct", *config)
+        self.train("rolling", *config, "--stop-after", "1")
+        path = self.root / "rolling"
+        cmd = [BINARY, "--data", self.data, *TRACE, "--resume", path,
+               "--save-state", "--save", path, "--save-every", "2",
+               "--sample-every", "2", "--sample-tokens", "0", "--prompt", "a" * 16384]
+        # Backpressure during step 2's sample gives the test time to observe and
+        # interrupt a running trainer before it starts step 3.
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              pipesize=4096) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and proc.poll() is None:
+                    checkpoint = path.read_bytes()
+                    if struct.unpack_from("<Q", checkpoint, 32) == (2,):
+                        self.check_state(checkpoint, 2, 7, 1, 2)
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("no step 2 checkpoint while training was still running")
+                self.assertIsNone(proc.poll())
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=10), -signal.SIGTERM)
+                self.assertEqual(path.read_bytes(), checkpoint)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=10)
+
+        log, resumed = self.train("rolling", "--resume", path, "--save-every", "2")
+        self.assertIn(b"done: 5 steps in", log)
+        self.check_state(resumed, 7, 7, 1, 2)
+        self.assertTrue(resumed == direct, "rolling checkpoint changed the training trajectory")
+
+    def test_periodic_checkpoint_requires_state_and_positive_interval(self):
+        path = self.root / "rolling"
+        args = ("--data", self.data, *TRACE, *MODEL, "--steps", "2")
+        self.cli(*args, "--save", path, "--save-every", "1", rc=9)
+        for value in ("0", "-1", "2steps", "9223372036854775808"):
+            with self.subTest(interval=value):
+                self.cli(*args, "--save", path, "--save-state", "--save-every", value, rc=9)
+        self.assertFalse(path.exists())
+
     def test_failed_write_preserves_in_place_checkpoint(self):
         directory = self.root / "nested"
         directory.mkdir()
@@ -150,13 +196,16 @@ class ResumeTests(unittest.TestCase):
             limit = len(original) - 1
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
-        args = ("--data", self.data, *TRACE, "--resume", target,
-                "--save-state", "--save", target, "--stop-after", "3")
-        self.cli(*args, cwd=self.root, preexec_fn=limit_save, rc=5)
-        self.assertTrue(path.read_bytes() == original, "failed save damaged the resume checkpoint")
-        self.assertEqual(list(directory.iterdir()), [path])
+        args = ("--data", self.data, *TRACE, "--resume", target, "--save-state", "--save", target)
+        for option in ("--stop-after", "--save-every"):
+            with self.subTest(option=option):
+                log = self.cli(*args, option, "3", cwd=self.root, preexec_fn=limit_save, rc=5)
+                if option == "--save-every":
+                    self.assertNotIn(b"step 4/8", log)
+                self.assertTrue(path.read_bytes() == original, "failed save damaged the resume checkpoint")
+                self.assertEqual(list(directory.iterdir()), [path])
 
-        self.cli(*args, cwd=self.root)
+        self.cli(*args, "--stop-after", "3", cwd=self.root)
         self.check_state(path.read_bytes(), 3, 8, 1, 2)
         self.assertEqual(list(directory.iterdir()), [path])
 
