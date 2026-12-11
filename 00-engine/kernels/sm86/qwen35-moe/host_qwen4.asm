@@ -46,7 +46,7 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %ifndef MTP_K
 %define MTP_K 1
 %endif
-%define MTP_CHUNK 64
+%define MTP_CHUNK 512
 ; Hyper-connection reads are 8192 wide with few rows, so on SM120 four warps share
 ; a row. Not measured on SM86, which keeps one warp per row.
 %ifdef SASS_SM120
@@ -98,6 +98,7 @@ mtp_draft_cnt0: resq 1
 mtp_draft_cnt1: resq 1
 mtp_rst_cnts:   resq 4
 mtp_graphs_ready: resb 1
+mtp_pad_last:   resb 1          ; the last block-40 pair is a placeholder
 mtp_draft_long: resb 1
 mtp_verify_long: resb 1
 alignb 8
@@ -1282,7 +1283,14 @@ mtp_run_block40:
     mov rdi,[token_ids_va]
     mov rsi,r13
     mov ecx,r14d
+    movzx eax,byte [mtp_pad_last]
+    sub ecx,eax
     rep movsd
+    test eax,eax
+    jz .tokens_staged
+    mov eax,[rsi-4]                 ; any valid token: repeat the previous one
+    stosd
+.tokens_staged:
     mov [position],r15
     mov [batch],r14
     mov rdx,[state_va]
@@ -1467,6 +1475,15 @@ mtp_after_forward:
     jbe .af_fin
     xor ebx,ebx                     ; idx = 0
     lea r14d,[r13d-1]               ; total_pairs = L - 1
+    ; Flash prefill needs the position and the batch to be multiples of 16, and a full
+    ; chunk has 511 pairs. Round up with a placeholder pair: attention is causal, so it
+    ; changes no other pair, and the next bridge or draft rewrites its KV position.
+    mov eax,r13d
+    or eax,[mtp_pos]
+    test eax,15
+    jnz .af_lp
+    mov r14d,r13d
+    mov byte [mtp_pad_last],1
 .af_lp:
     cmp ebx,r14d
     jae .af_fin
@@ -1476,6 +1493,12 @@ mtp_after_forward:
     jbe .af_n_ok
     mov edx,MTP_CHUNK
 .af_n_ok:
+    test dword [mtp_pos],15
+    jnz .af_n_set
+    cmp edx,16
+    jb .af_n_set
+    and edx,~15                     ; keep the batch on flash prefill, leave the rest
+.af_n_set:
     push rdx
     mov rdi,[hc_dim]
     shl rdi,2
@@ -1488,6 +1511,10 @@ mtp_after_forward:
     pop rdx
     add [mtp_pos],rdx
     add ebx,edx
+    cmp byte [mtp_pad_last],0
+    je .af_lp
+    dec qword [mtp_pos]             ; the placeholder pair does not count
+    mov byte [mtp_pad_last],0
     jmp .af_lp
 
 .af_fin:

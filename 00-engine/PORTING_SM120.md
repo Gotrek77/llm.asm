@@ -279,15 +279,16 @@ Tested on an RTX 5090 Laptop, Linux only. The pack takes the same `-DSASS_SM120`
 - **Prefill attention:** `k_flash256_half_4w` replaces four CTAs that each read the same keys with one four-warp CTA. Same bits as `k_flash256_half`.
 - **Decode attention:** `k_flash256_decode` computes the eight query heads of a KV group in one CTA, so each cached key is read once. It needs a 256 head dimension, eight heads per KV head, an FP16 cache and position 512 or more. At 32K, `Qwen4` attention goes from 5.1 to 1.0 ms per token. Queries are rounded to FP16 as in prefill, so some greedy continuations change.
 - **IQ4_XS gate/up:** in `k_moe_gate_up_swiglu_iq4xs_pairs` a lane takes eight weights of one sub-block instead of one weight of each, and reads a byte-to-two-values table. `Qwen4` tg64 goes from 142 to 154.5 tok/s. The FP32 sum order changes.
+- **MTP verify:** the two tokens of a verify pass share one launch per int8 or Q5_K matvec (`kernels_mtp_pair.asm`), so each weight is read and unpacked once. Every token repeats the single-token arithmetic, so the output bits do not change. Over 600 tokens, MTP goes from 152 to 183 tok/s on code, 121 to 145 on a story, 162 to 193 on a list and 148 to 175 on an explanation; `--no-mtp` gives about 146 on all four.
+- **MTP prefill:** a full 512-token chunk leaves 511 pairs for block 40, which ran as seven flash batches of 64 and 63 pairs on the slow path. It now runs as one batch of 512 whose last pair is a placeholder. This is shared host code. The MTP cost at 64K goes from 5.8 to 1.8 s.
 
-The two benchmark tables below predate the `cbuf0`, hyper-connection, attention and IQ4_XS changes. After them, `Qwen4` without MTP gives tg64 154.5 and tg128 149.6. After the attention changes but before IQ4_XS:
+The two benchmark tables below predate the `cbuf0`, hyper-connection, attention, IQ4_XS and MTP changes. After them, `Qwen4` without MTP gives tg64 154.5 and tg128 149.6. By context length, with all the changes above:
 
 | Context | Prefill, MTP | Prefill, `--no-mtp` | Decode, MTP | Decode, `--no-mtp` |
 |---|---|---|---|---|
-| 16K | 6.2 s | 5.5 s | 141 tok/s | 130 tok/s |
-| 32K | 14.2 s | 12.3 s | 132 | 119 |
-| 48K | 24.3 s | 20.7 s | 121 | 115 |
-| 64K | 36.4 s | 30.6 s | 121 | 109 |
+| 16K | 5.6 s | 5.4 s | 183 tok/s | 140 tok/s |
+| 32K | 12.8 s | 12.2 s | 167 | 131 |
+| 64K | 32.4 s | 30.6 s | 156 | 118 |
 
 ### Checks
 

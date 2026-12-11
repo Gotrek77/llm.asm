@@ -85,6 +85,8 @@ s_moe_out: resq 1
 route_deferred: resd 1
 alignb 8
 decode_q_input: resq 1
+decode_q_len: resd 1             ; elements quantized from decode_q_input
+alignb 8
 imma_input: resq 1
 imma_q: resq 1
 imma_sc: resq 1
@@ -859,6 +861,8 @@ emit_rmsnorm:
 .packed:
     ; The decode quantizer and normalized FP32 view share the same reduction.
     mov [decode_q_input],rdx
+    mov eax,[dim]
+    mov [decode_q_len],eax
     ARG64_AT 0x28,[imma_q]
     ARG64_AT 0x30,[imma_sc]
     OP_EX k_norm_quant256,1,256,56,1024
@@ -885,6 +889,74 @@ emit_vec_add:
     mov [grid_y],eax
     ret
 
+%ifdef SASS_SM120
+; Two-token verify matvec that reads the weights once, bit-identical to single-token decode.
+; Takes emit_fast_gemv's registers. CF=1 if launched; CF=0 leaves RAX and RCX untouched.
+try_pair_gemv:
+    push rax
+    push rcx
+    cmp qword [batch],2
+    jne .no
+    test r14d,r14d
+    jnz .no
+    cmp eax,13
+    je .q5k
+    cmp byte [use_imma],0
+    je .no
+    cmp eax,14
+    je .q6k
+    cmp eax,8
+    jne .no
+    cmp qword [rbx+tensor.imma],0
+    je .no
+    test ecx,1023
+    jnz .no
+    call .quantize
+    ARG64_AT 0x00,[rbx+tensor.imma]
+    mov edi,k_gemv_q8_dp4a_pair
+    jmp .int8
+.q6k:
+    test ecx,255
+    jnz .no
+    call .quantize
+    WEIGHT_VA 0x00,rbx
+    mov edi,k_matvec_q6_k_pair
+.int8:
+    ARG64_AT 0x10,[imma_q]
+    ARG64_AT 0x28,[imma_sc]
+    jmp .launch
+.q5k:
+    test ecx,255
+    jnz .no
+    WEIGHT_VA 0x00,rbx
+    mov [args+0x10],r12
+    mov edi,k_gemv_q5k_pair
+.launch:
+    mov [args+0x08],r13
+    ARG32_AT 0x18,[rbx+tensor.n]
+    ARG32_AT 0x1c,[rbx+tensor.k]
+    ARG32_AT 0x20,[rbx+tensor.row]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov esi,[rbx+tensor.n]
+    add esi,3
+    shr esi,2
+    OP_EX edi,rsi,128,64,1024
+    pop rcx
+    pop rax
+    stc
+    ret
+.no:
+    pop rcx
+    pop rax
+    clc
+    ret
+.quantize:
+    mov rdi,r12
+    add ecx,ecx
+    jmp emit_decode_quant
+%endif
+
 ; Fast single-matrix GEMV dispatcher:
 ;   RDI = tensor ptr, RSI = x_va, RDX = y_va, ECX = flags (bit0=add_res, bit1=mul_sig),
 ;   R8  = scale_va (for bit1), R9D = prefer_4w (1 = use 4w when K>=1024 & Q8_0)
@@ -909,6 +981,10 @@ emit_fast_gemv:
     je .dispatch
     cmp qword [batch],1
     je .dispatch
+%ifdef SASS_SM120
+    call try_pair_gemv
+    jc .done
+%endif
     cmp eax,14
     jne .verify_q8
     cmp byte [use_imma],0
@@ -3110,8 +3186,12 @@ quant_multi_input:
 emit_decode_quant:
     ; RDI is the FP32 input and ECX is the number of elements.
     cmp rdi,[decode_q_input]
-    je .done
+    jne .quantize
+    cmp ecx,[decode_q_len]
+    jbe .done
+.quantize:
     mov [decode_q_input],rdi
+    mov [decode_q_len],ecx
     ARG64_AT 0x00,[imma_q]
     ARG64_AT 0x08,[imma_sc]
     mov [args+0x10],rdi
