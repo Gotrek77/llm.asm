@@ -2564,7 +2564,11 @@ emit_one_layer:
     mov rsi,[ffwidth]
     add rsi,3
     shr rsi,2
+%ifdef SASS_SM120
+    OP_EX k_moe_gate_up_swiglu_iq4xs_pairs,rsi,128,64,0x900
+%else
     OP_EX k_moe_gate_up_swiglu_iq4xs,rsi,128,64,1024
+%endif
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1

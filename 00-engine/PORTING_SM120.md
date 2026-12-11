@@ -275,7 +275,19 @@ Tested on an RTX 5090 Laptop, Linux only. The pack takes the same `-DSASS_SM120`
 - **Stale L1 (3.6):** every kernel starts with `CCTL.IVALL`, not only the K-quant GEMMs, because the graphs chain QMDs over reused buffers. This is a precaution. On `Qwen3.5-0.8B-Q8_0` it costs about 4% of pp512 and less than 1% of decode.
 - **QMD v05:** built as v03 in cached memory and converted in place before upload. `cbuf0` moves up to 0x200 inside the same 1 KiB slot: 0x180, not 256-byte aligned, costs about 2% of decode.
 - **MTP:** greedy decode with MTP gave different tokens than `--no-mtp`. Neither cause was specific to SM120, so the fix is in the shared host code. Baking the restore graphs overwrote `ple_prev`, which gave the first two tokens a wrong PLE context. The batch-2 verify graph also used FP32/HMMA kernels where single-token decode uses the int8 ones. The fix costs MTP about 8% of its speed (143 to 131 tok/s). It also moves the split-attention threshold from position 1,024 to 512 without MTP, `Qwen3.5` included.
-- **Hyper-connections:** the `Qwen4` reads (8192 wide, 260 rows) use four warps per row. With the `cbuf0` move, `Qwen4` tg64 goes from 128 to 142 tok/s. The benchmark tables below predate both changes.
+- **Hyper-connections:** the `Qwen4` reads (8192 wide, 260 rows) use four warps per row. With the `cbuf0` move, `Qwen4` tg64 goes from 128 to 142 tok/s.
+- **Prefill attention:** `k_flash256_half_4w` replaces four CTAs that each read the same keys with one four-warp CTA. Same bits as `k_flash256_half`.
+- **Decode attention:** `k_flash256_decode` computes the eight query heads of a KV group in one CTA, so each cached key is read once. It needs a 256 head dimension, eight heads per KV head, an FP16 cache and position 512 or more. At 32K, `Qwen4` attention goes from 5.1 to 1.0 ms per token. Queries are rounded to FP16 as in prefill, so some greedy continuations change.
+- **IQ4_XS gate/up:** in `k_moe_gate_up_swiglu_iq4xs_pairs` a lane takes eight weights of one sub-block instead of one weight of each, and reads a byte-to-two-values table. `Qwen4` tg64 goes from 142 to 154.5 tok/s. The FP32 sum order changes.
+
+The two benchmark tables below predate the `cbuf0`, hyper-connection, attention and IQ4_XS changes. After them, `Qwen4` without MTP gives tg64 154.5 and tg128 149.6. After the attention changes but before IQ4_XS:
+
+| Context | Prefill, MTP | Prefill, `--no-mtp` | Decode, MTP | Decode, `--no-mtp` |
+|---|---|---|---|---|
+| 16K | 6.2 s | 5.5 s | 141 tok/s | 130 tok/s |
+| 32K | 14.2 s | 12.3 s | 132 | 119 |
+| 48K | 24.3 s | 20.7 s | 121 | 115 |
+| 64K | 36.4 s | 30.6 s | 121 | 109 |
 
 ### Checks
 

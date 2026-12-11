@@ -64,6 +64,12 @@
     dq (0x0000000000001600 | ((%4) & 255) | (%5))
 %endmacro
 
+; SHF.R.U32.HI Rd, RZ, Rshift, Ra
+%macro S_SHF_R_U32_R 4-5 PRED_PT
+    dq (0x0219 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (255 << 24) | (((%3) & 255) << 32))
+    dq (0x0000000000011600 | ((%2) & 255) | (%4))
+%endmacro
+
 ; S_SHF_L_U32_R Rd, Ra_lo, Rb_shift, Rc_hi, ctrl [, pred]  (SHF.L.U32 Rd, Ra, Rb, Rc)
 %macro S_SHF_L_U32_R 5-6 PRED_PT
     dq (0x0219 | (((%6) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
