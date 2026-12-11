@@ -308,9 +308,30 @@ RTX 5090 Laptop, `--bench --kv-fp16 --max-seq 4096`, median of three runs, tok/s
 
 A first run with the PLE file out of the page cache gave pp512 1,601 on `Qwen4`. Over 1,000 generated tokens `Qwen4` reaches 131 tok/s with MTP and 122 without. `--bench` with MTP measured 79 tok/s before the MTP fix, which does not match real generation; not investigated.
 
+#### `Qwen4` by context length
+
+Same model and laptop, FP16 cache, real documents as the prompt, 400 generated tokens. Prefill excludes 2.6 s of startup; 16K and above are means of two runs.
+
+| Context | `--max-seq` | Prefill, MTP | Prefill, `--no-mtp` | Decode, MTP | Decode, `--no-mtp` |
+|---|---|---|---|---|---|
+| 2K | 16,384 | - | - | 137 tok/s | 120 tok/s |
+| 4K | 16,384 | - | - | 129 | 118 |
+| 8K | 16,384 | - | - | 126 | 107 |
+| 15K | 16,384 | - | - | 108 | 101 |
+| 16K | 32,768 | 7.3 s | 6.0 s | 110 | 95 |
+| 24K | 32,768 | 11.9 s | 10.3 s | 96 | 86 |
+| 32K | 65,536 | 18.0 s | 15.3 s | 91 | 76 |
+| 48K | 65,536 | 33.6 s | 28.2 s | 78 | 67 |
+| 64K | 65,536 | 54.5 s | 45.2 s | 74 | 58 |
+
+- **Output:** from 16K to 64K, `Qwen4` found both facts hidden in the prompt, and MTP gave the same 401 tokens as `--no-mtp`.
+- **Memory:** the process peaks at 20.3 GiB with `--max-seq` 4,096, 20.6 GiB with 16,384, 20.9 GiB with 32,768 and 21.6 GiB with 65,536, on a 23.9 GiB card.
+- **MTP:** it slows prefill, so at 64K it saves time only above about 2,400 generated tokens.
+- **Open problem:** one 64K MTP run did not finish in 180 s; it normally takes 57 s. The next 24 runs at 64K passed, and the kernel log shows no Xid. The cause is unknown, so a rare hang is not excluded.
+
 ### Not tested
 
-- `Qwen4` above `--max-seq` 16,384 (21.1 GiB peak; 20.8 GiB at 4,096), and its tokenizer: llama.cpp `b12590` does not know the `qwen4` pre-tokenizer.
+- The `Qwen4` tokenizer: llama.cpp `b12590` does not know the `qwen4` pre-tokenizer.
 - The MTP fix on an RTX 3090 or in a bare-metal boot. Both build.
 - `qwen35` on the desktop RTX 5090.
 
