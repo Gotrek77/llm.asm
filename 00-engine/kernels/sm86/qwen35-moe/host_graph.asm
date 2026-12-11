@@ -2030,11 +2030,18 @@ emit_one_layer:
     ARG32_AT 0x44,[qwidth]
     ARG32_AT 0x48,[kvwidth]
     ARG32_AT 0x4c,[position]
+%ifdef SASS_SM120
+    mov dword [k_regs],252
+    mov dword [k_shmem],0x3000
+    mov edi,k_flash256_half_4w
+%else
+    ; The four-warp kernel is not measured on SM86.
     mov dword [grid_z],4
     mov dword [k_block_x],32
     mov dword [k_regs],224
     mov dword [k_shmem],2048
     mov edi,k_flash256_half
+%endif
     call launch_ex
     jmp .fa_wo
 .fa_simt:

@@ -1,7 +1,99 @@
+; Online softmax of the 8 scores in R48..55: two query rows, four key columns a
+; lane, over the four lanes of a row. Both rows advance together.
+%define FLASH_BUF(b) (64+(b)*16+((b)!=0)*112)
+%define FLASH_T(r,n) (240+(r)*6+(n))
+; A MUFU must not set a write barrier that another one still holds, so take
+; barriers 2 to 5 in turn and wait for each before its reuse.
+%macro FLASH_EX2 2
+    S_MUFU MUFU_EX2, %1, %2, CTRL_WR_WAIT(2+(_x&3), (_x>3)*(4<<(_x&3)), 1)
+    %assign _x _x+1
+%endmacro
+%macro FLASH_SOFTMAX 0
+    %assign _x 0
+    %assign _r 0
+    %rep 2
+        S_FMAX_R FLASH_T(_r,0), (48+2*_r), (49+2*_r), CTRL_ALU(1)
+        S_FMAX_R FLASH_T(_r,1), (52+2*_r), (53+2*_r), CTRL_ALU(6)
+        S_FMAX_R FLASH_T(_r,0), FLASH_T(_r,0), FLASH_T(_r,1), CTRL_ALU(6)
+        S_SHFL_BFLY FLASH_T(_r,3), FLASH_T(_r,0), 2, CTRL_WR(4, 2)
+        %assign _r _r+1
+    %endrep
+    %assign _r 0
+    %rep 2
+        S_FMAX_R FLASH_T(_r,4), FLASH_T(_r,0), FLASH_T(_r,3), CTRL_WAIT((_r==0)*16, 6)
+        %assign _r _r+1
+    %endrep
+    S_SHFL_BFLY FLASH_T(0,5), FLASH_T(0,4), 1, CTRL_WR(4, 2)
+    S_SHFL_BFLY FLASH_T(1,5), FLASH_T(1,4), 1, CTRL_WR(4, 2)
+    %assign _r 0
+    %rep 2
+        S_FMAX_R FLASH_T(_r,0), FLASH_T(_r,4), FLASH_T(_r,5), CTRL_WAIT((_r==0)*16, 6)
+        S_FMAX_R FLASH_T(_r,0), FLASH_T(_r,0), (40+_r), CTRL_ALU(6)
+        S_FSUB_R FLASH_T(_r,1), (40+_r), FLASH_T(_r,0), CTRL_ALU(1)
+        S_MOV_R (40+_r), FLASH_T(_r,0), CTRL_ALU(1)
+        %assign _j 0
+        %rep 4
+            %assign _s (48+2*_r+(_j&1)+(_j>>1)*4)
+            S_FSUB_R _s, _s, FLASH_T(_r,0), CTRL_ALU(1)
+            %assign _j _j+1
+        %endrep
+        S_FMUL_I FLASH_T(_r,1), FLASH_T(_r,1), F32_LOG2E, CTRL_ALU(1)
+        %assign _j 0
+        %rep 4
+            %assign _s (48+2*_r+(_j&1)+(_j>>1)*4)
+            S_FMUL_I _s, _s, F32_LOG2E, CTRL_ALU(1+(_j==3)*5)
+            %assign _j _j+1
+        %endrep
+        FLASH_EX2 FLASH_T(_r,2), FLASH_T(_r,1)
+        %assign _j 0
+        %rep 4
+            %assign _s (48+2*_r+(_j&1)+(_j>>1)*4)
+            FLASH_EX2 _s, _s
+            %assign _j _j+1
+        %endrep
+        %assign _r _r+1
+    %endrep
+    %assign _r 0
+    %rep 2
+        S_FADD_R FLASH_T(_r,0), (48+2*_r), (49+2*_r), CTRL_WAIT((_r==0)*60, 1)
+        S_FADD_R FLASH_T(_r,1), (52+2*_r), (53+2*_r), CTRL_ALU(1)
+        %assign _r _r+1
+    %endrep
+    %assign _r 0
+    %rep 2
+        %assign _j 0
+        %rep 8
+            S_FMUL_R (160+4*_j+2*_r), (160+4*_j+2*_r), FLASH_T(_r,2), CTRL_ALU(1)
+            S_FMUL_R (161+4*_j+2*_r), (161+4*_j+2*_r), FLASH_T(_r,2), CTRL_ALU(1)
+            %assign _j _j+1
+        %endrep
+        S_FADD_R FLASH_T(_r,0), FLASH_T(_r,0), FLASH_T(_r,1), CTRL_ALU(6)
+        S_SHFL_BFLY FLASH_T(_r,3), FLASH_T(_r,0), 2, CTRL_WR(4, 2)
+        %assign _r _r+1
+    %endrep
+    S_FADD_R FLASH_T(0,4), FLASH_T(0,0), FLASH_T(0,3), CTRL_WAIT(16, 1)
+    S_FADD_R FLASH_T(1,4), FLASH_T(1,0), FLASH_T(1,3), CTRL_ALU(6)
+    S_SHFL_BFLY FLASH_T(0,5), FLASH_T(0,4), 1, CTRL_WR(4, 2)
+    S_SHFL_BFLY FLASH_T(1,5), FLASH_T(1,4), 1, CTRL_WR(4, 2)
+    S_FADD_R FLASH_T(0,0), FLASH_T(0,4), FLASH_T(0,5), CTRL_WAIT(16, 1)
+    S_FADD_R FLASH_T(1,0), FLASH_T(1,4), FLASH_T(1,5), CTRL_ALU(6)
+    S_FFMA_R R42, R42, FLASH_T(0,2), FLASH_T(0,0), CTRL_ALU(1)
+    S_FFMA_R R43, R43, FLASH_T(1,2), FLASH_T(1,0), CTRL_ALU(1)
+%endmacro
 ; Head dimension 256, FP16 cache. One warp computes 16 queries and a
 ; 64-channel value panel. The host selects complete 16-token causal tiles.
 ; R96..159 hold all Q fragments. R160..191 hold the FP32 output fragments.
-KERNEL k_flash256_half
+; With four warps, R64..79 and R192..239 (FLASH_BUF) buffer keys, then values.
+; %1 = name, %2 = warps per CTA.
+; With one warp, grid z picks the panel, so four CTAs repeat the same scores.
+; With four, the warp picks it: each scores one key tile of a group of four and
+; shares the result through shared memory. The arithmetic and its order do not
+; change, so both give the same bits.
+; Shared memory, four warps: 2 KiB of staged values per warp, then 1 KiB of
+; scores per warp at FLASH_SCORES.
+%define FLASH_SCORES 0x2000
+%macro FLASH256 2
+KERNEL %1
     S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_S2R R2, SR_CTAID_Y, CTRL_WR(2, 1)
@@ -20,6 +112,10 @@ KERNEL k_flash256_half
     S_MOV_C0 R7, 0x1a8, CTRL_ALU(1)     ; kvwidth
     S_MOV_C0 R39, 0x1ac, CTRL_ALU(1)    ; position before this batch
     S_MOV_C0 R9, 0x198, CTRL_ALU(4)     ; log2 GQA group size
+%if %2 == 4
+    S_SHF_R_U32_I R3, R0, 5, CTRL_WAIT(15, 1)   ; warp = value panel
+    S_LOP3_I R0, R0, 31, LOP3_AND, CTRL_ALU(6)  ; lane
+%endif
     S_SHF_R_U32_I R4, R0, 2, CTRL_WAIT(15, 1)
     S_LOP3_I R5, R0, 3, LOP3_AND, CTRL_ALU(6)
     S_SHL_I R5, R5, 1, CTRL_ALU(1)      ; pair column
@@ -64,6 +160,14 @@ KERNEL k_flash256_half
     S_LOP3_I R32, R0, 15, LOP3_AND, CTRL_ALU(6)
     S_SHL_I R31, R31, 4, CTRL_ALU(6)
     S_IMAD_I R31, R32, 128, R31, CTRL_ALU(6)
+%if %2 == 4
+    S_SHL_I R44, R0, 5, CTRL_ALU(1)             ; lane's score slot
+    S_SHF_R_U32_I R47, R3, 2, CTRL_ALU(6)       ; warp's first key in a group
+    S_IMAD_I R30, R47, 128, R30, CTRL_ALU(1)    ; 2 KiB value stage per warp
+    S_IMAD_I R31, R47, 128, R31, CTRL_ALU(1)
+    S_IMAD_I R46, R47, 64, R44, CTRL_ALU(1)     ; where this warp puts its scores
+    S_SHL_I R19, R7, 1, CTRL_ALU(6)             ; bytes per key row
+%endif
     ; Each lane owns two adjacent channels of query g and query g+8.
     %assign _k 0
     %rep 16
@@ -93,6 +197,7 @@ KERNEL k_flash256_half
         S_MOV_I (160+_i), 0, CTRL_ALU(1)
         %assign _i _i+1
     %endrep
+%if %2 == 1
 .tile:
     ; Stage 16 rows x 64 FP16 values while the warp multiplies Q by K.
     %assign _i 0
@@ -212,6 +317,111 @@ KERNEL k_flash256_half
     %endrep
     S_IADD3_I R38, R38, 16, RZ, CTRL_ALU(6)
     S_BRA .tile, PRED_NP4, CTRL_ALU(5)
+%else
+.group:
+    ; This warp's key tile. A group can run past the last tile: repeat it, so
+    ; that every warp reaches the barriers and no load leaves the cache.
+    S_IADD3_R R18, R38, R47, RZ, CTRL_ALU(6)
+    S_IMIN_U32_R R18, R18, R39, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_R R92, R18, R19, R14, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_R R94, R18, R19, R16, CTRL_ALU(6)
+    %assign _i 0
+    %rep 8
+        S_MOV_I (48+_i), 0, CTRL_ALU(1)
+        %assign _i _i+1
+    %endrep
+    ; Load the whole key tile at once. Barrier _b guards FLASH_BUF(_b).
+    %assign _k 0
+    %rep 16
+        %assign _b (_k>>2)
+        %assign _g (FLASH_BUF(_b)+4*(_k&3))
+        S_LDG_E (_g),   R92, (_k*32),    CTRL_WR(_b, 1)
+        S_LDG_E (_g+1), R92, (_k*32+16), CTRL_WR(_b, 1)
+        S_LDG_E (_g+2), R94, (_k*32),    CTRL_WR(_b, 1)
+        S_LDG_E (_g+3), R94, (_k*32+16), CTRL_WR(_b, 1)
+        %assign _k _k+1
+    %endrep
+    %assign _k 0
+    %rep 16
+        %assign _b (_k>>2)
+        %assign _g (FLASH_BUF(_b)+4*(_k&3))
+        S_HMMA_16816_F32 R48, (96+4*_k), (_g), R48, CTRL_WAIT(((_k&3)==0) << _b, 4)
+        S_HMMA_16816_F32 R52, (96+4*_k), (_g+2), R52, CTRL_ALU(4)
+        %assign _k _k+1
+    %endrep
+    S_ISETP_U32_R CMP_EQ, P4, R18, R39, CTRL_YLD(13)
+    S_NOP CTRL_YLD(12)
+    ; Load the values of the group's four tiles while the scores are shared.
+    ; The pointers stop at the last tile.
+    S_MOV_R R18, R38, CTRL_ALU(5)
+    %assign _t 0
+    %rep 4
+        %assign _i 0
+        %rep 4
+            S_LDG_E_128 (FLASH_BUF(_t)+4*_i), (80+2*_i), 0, CTRL_WR_RD_WAIT((_t>>1), RB120(4), 0, 1)
+            %assign _i _i+1
+        %endrep
+        S_ISETP_U32_R CMP_LT, P6, R18, R39, CTRL_YLD(13)
+        S_IADD3_I R18, R18, 16, RZ, CTRL_WAIT(WB120(16), 1)
+        %assign _i 0
+        %rep 4
+            S_IMAD_WIDE_U32_I (80+2*_i), R7, 32, (80+2*_i), CTRL_ALU(1+(_i==3)*5), PRED_P6
+            %assign _i _i+1
+        %endrep
+        %assign _t _t+1
+    %endrep
+    %assign _i 0
+    %rep 8
+        S_FMUL_I (48+_i), (48+_i), 0x3d800000, CTRL_ALU(1)
+        %assign _i _i+1
+    %endrep
+    S_BRA .scores, PRED_NP4, CTRL_ALU(5)
+    %assign _i 0
+    %rep 8
+        S_ISETP_U32_R CMP_GT, P0, (34+(_i>>2)*2+(_i&1)), (32+((_i>>1)&1)), CTRL_YLD(13)
+        S_MOV_I (48+_i), 0xff800000, CTRL_ALU(1), PRED_P0
+        %assign _i _i+1
+    %endrep
+.scores:
+    S_NOP CTRL_ALU(6)
+    S_STS_128 R46, FLASH_SCORES, R48, CTRL_RD(RB120(4), 2)
+    S_STS_128 R46, (FLASH_SCORES+16), R52, CTRL_RD(RB120(4), 2)
+    S_BAR_SYNC CTRL_WAIT(WB120(16), 6)
+    ; Barriers 0 and 1 still guard the pending values: the rest uses 2 to 5.
+    %assign _t 0
+    %rep 4
+        S_ISETP_U32_R CMP_EQ, P4, R38, R39, CTRL_ALU(1)
+        S_LDS_128 R48, R44, (FLASH_SCORES+_t*1024), CTRL_WR(4, 2)
+        S_LDS_128 R52, R44, (FLASH_SCORES+_t*1024+16), CTRL_WR(4, 2)
+        S_NOP CTRL_WAIT(16, 1)
+        FLASH_SOFTMAX
+        S_F32_TO_F16_PACK R56, R49, R48, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R57, R51, R50, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R58, R53, R52, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R59, R55, R54, CTRL_ALU(6)
+        %assign _i 0
+        %rep 4
+            S_STS_128 R30, (_i*512), (FLASH_BUF(_t)+4*_i), CTRL_RD_WAIT(4, (1 << (_t>>1)), 1)
+            %assign _i _i+1
+        %endrep
+        S_BAR_SYNC CTRL_WAIT(16, 6)
+        %assign _i 0
+        %rep 4
+            S_LDSM_16_MT88_4 (FLASH_BUF(_t)+4*_i), R31, (_i*32), CTRL_WR(4+(_i>>1), 1)
+            %assign _i _i+1
+        %endrep
+        %assign _i 0
+        %rep 8
+            S_HMMA_16816_F32 (160+4*_i), R56, (FLASH_BUF(_t)+2*_i), (160+4*_i), CTRL_WAIT(((_i&3)==0) << (4+(_i>>2)), 4)
+            %assign _i _i+1
+        %endrep
+        S_IADD3_I R38, R38, 16, RZ, CTRL_ALU(1)
+        S_BRA .last, PRED_P4, CTRL_ALU(5)
+        %assign _t _t+1
+    %endrep
+    S_BRA .group, PRED_PT, CTRL_ALU(5)
+.last:
+%endif
     ; The gate follows its query in the interleaved raw projection.
     S_MUFU MUFU_RCP, R42, R42, CTRL_WR(0, 1)
     S_MUFU MUFU_RCP, R43, R43, CTRL_WR(1, 1)
@@ -244,6 +454,9 @@ KERNEL k_flash256_half
         %assign _i _i+1
     %endrep
     FINISH
+%endmacro
+FLASH256 k_flash256_half, 1
+FLASH256 k_flash256_half_4w, 4
 
 ; A lane owns one score stripe. All eight warps in a head CTA compute identical
 ; coefficients, then each thread reduces one of the 256 output channels.
