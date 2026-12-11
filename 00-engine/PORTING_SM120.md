@@ -273,8 +273,9 @@ Tested on an RTX 5090 Laptop, Linux only. The pack takes the same `-DSASS_SM120`
 - **Encoding:** `S_LDG_E_U8` hardcoded the SM86 `URZ` index (49 slots), and `S_IMIN_U32_R` still emitted `IMNMX` (3 slots). `nvdisasm` accepts both, so `verify-sm120` compares the SM86 and SM120 disassembly.
 - **Timing:** 79 fixed-latency pairs (3.2) and 1,084 late register reads (3.8) fixed. Both counts are now 0.
 - **Stale L1 (3.6):** every kernel starts with `CCTL.IVALL`, not only the K-quant GEMMs, because the graphs chain QMDs over reused buffers. This is a precaution. On `Qwen3.5-0.8B-Q8_0` it costs about 4% of pp512 and less than 1% of decode.
-- **QMD v05:** built as v03 in cached memory and converted in place before upload. `cbuf0` moves up inside the same 1 KiB slot.
+- **QMD v05:** built as v03 in cached memory and converted in place before upload. `cbuf0` moves up to 0x200 inside the same 1 KiB slot: 0x180, not 256-byte aligned, costs about 2% of decode.
 - **MTP:** greedy decode with MTP gave different tokens than `--no-mtp`. Neither cause was specific to SM120, so the fix is in the shared host code. Baking the restore graphs overwrote `ple_prev`, which gave the first two tokens a wrong PLE context. The batch-2 verify graph also used FP32/HMMA kernels where single-token decode uses the int8 ones. The fix costs MTP about 8% of its speed (143 to 131 tok/s). It also moves the split-attention threshold from position 1,024 to 512 without MTP, `Qwen3.5` included.
+- **Hyper-connections:** the `Qwen4` reads (8192 wide, 260 rows) use four warps per row. With the `cbuf0` move, `Qwen4` tg64 goes from 128 to 142 tok/s. The benchmark tables below predate both changes.
 
 ### Checks
 

@@ -47,6 +47,13 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %define MTP_K 1
 %endif
 %define MTP_CHUNK 64
+; Hyper-connection reads are 8192 wide with few rows, so on SM120 four warps share
+; a row. Not measured on SM86, which keeps one warp per row.
+%ifdef SASS_SM120
+%define HC_PREFER_4W 1
+%else
+%define HC_PREFER_4W 0
+%endif
 %define MTP_VERIFY_QMDS 4096        ; launch_ex rejects more pending QMDs
 
 section .bss
@@ -846,7 +853,7 @@ emit_hc_read:
     mov rdx,[s_hc_lo]
     xor ecx,ecx
     xor r8d,r8d
-    xor r9d,r9d
+    mov r9d,HC_PREFER_4W
     call emit_fast_gemv
 
     ; 3. Optional s_hc_inj = sR_norm @ inj_t.T  ([batch, 8192] -> [batch, 4])
@@ -857,7 +864,7 @@ emit_hc_read:
     mov rdx,[s_hc_inj]
     xor ecx,ecx
     xor r8d,r8d
-    xor r9d,r9d
+    mov r9d,HC_PREFER_4W
     call emit_fast_gemv
 .no_inj:
 

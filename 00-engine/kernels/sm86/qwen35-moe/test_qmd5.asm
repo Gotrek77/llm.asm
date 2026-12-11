@@ -52,7 +52,7 @@ quit:
     mov dword [k_regs],40
     mov dword [grid_y],7
     mov qword [args],0x11223344
-    mov qword [args+31*8],0x55667788
+    mov qword [args+19*8],0x55667788
 %assign i 1
 %rep 3
     mov edi,sass_begin
@@ -76,15 +76,15 @@ quit:
     mov rcx,(1<<49)-1
     and rax,rcx
     shl rax,6
-    CHECK qword,rax,SLOT(%1)+0x180              ; CONSTANT_BUFFER_ADDR
+    CHECK qword,rax,SLOT(%1)+0x200              ; CONSTANT_BUFFER_ADDR
     mov rax,[SLOT(%1)+1395/8]
     shr rax,1395&7
     and eax,0x1fff
-    CHECK dword,eax,(1024-0x180-32)/16          ; CONSTANT_BUFFER_SIZE_SHIFTED4
-    CHECK qword,[SLOT(%1)+0x180+0x160],0x11223344
-    CHECK qword,[SLOT(%1)+0x180+0x160+31*8],0x55667788
+    CHECK dword,eax,(1024-0x200)/16             ; CONSTANT_BUFFER_SIZE_SHIFTED4
+    CHECK qword,[SLOT(%1)+0x200+0x160],0x11223344
+    CHECK qword,[SLOT(%1)+0x200+0x160+19*8],0x55667788
     mov rax,GPU_SHARED_MEM_WINDOW
-    CHECK qword,[SLOT(%1)+0x180+0x18],rax
+    CHECK qword,[SLOT(%1)+0x200+0x18],rax
 %endmacro
 ; %1 = slot, %2 = linked to the next slot, %3 = release enabled
 %macro CHECK_LINK 3

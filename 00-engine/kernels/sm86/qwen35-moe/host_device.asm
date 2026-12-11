@@ -1,17 +1,20 @@
 ; Decode attention switches to split-K stripes at this position.
 %define STRIPE_POSITION 512
 ; Slot layout: QMD at +0, cbuf0 after it, kernel arguments at cbuf0 + 0x160.
-; Blackwell takes 384-byte v05 QMDs, so cbuf0 moves up and its size drops to
-; what the arguments need. The QMDs are built as v03 in qmd_host and converted
+; Blackwell takes 384-byte v05 QMDs, so cbuf0 moves up to 0x200 and keeps room
+; for 20 argument qwords; kernels read 16. At 0x180, not 256-byte aligned, every
+; launch costs about 0.2 us more. The QMDs are built as v03 in qmd_host and converted
 ; in place just before upload.
 QMD_SLOT equ 1024
 %ifdef SASS_SM120
-QMD_CBUF equ 0x180
-QMD_CBUF_SIZE4 equ (0x160+32*8)/16
+QMD_CBUF equ 0x200
+QMD_ARGS equ 20
+QMD_CBUF_SIZE4 equ (0x160+QMD_ARGS*8)/16
 QMD_PAYLOAD equ 544/8
 extern gpu_qmd_to_v5
 %else
 QMD_CBUF equ 0x100
+QMD_ARGS equ 32
 QMD_CBUF_SIZE4 equ 0x30
 QMD_PAYLOAD equ 104
 %endif
@@ -231,7 +234,7 @@ launch_ex:
     mov [rbx+74],ax
     lea rdi,[rbx+QMD_CBUF+0x160]
     lea rsi,[args]
-    mov ecx,32
+    mov ecx,QMD_ARGS
     rep movsq
     inc qword [pending]
     pop rbx
