@@ -2064,10 +2064,32 @@ emit_one_layer:
     ; The V projection is already cached. Reuse its CHUNK-row arena for stripes.
     ; For batch=1..4: 4 * 16 * 32 * 1056 = 2.16 MiB <= sv (8 MiB at CHUNK=512).
     ARG64_AT 0x40,[sv]
+%ifdef SASS_SM120
+    cmp qword [gqa_shift],3
+    jne .fa_stripes
+    ; The eight heads of a KV group share their cache reads.
+    ARG32_AT 0x48,[batch]
+    mov eax,[batch]
+    inc eax
+    shr eax,1
+    mov [grid_y],eax
+    mov dword [grid_z],32
+    mov dword [k_block_x],128
+    mov dword [k_regs],252
+    mov dword [k_shmem],0x3000
+    mov dword [k_smem_cfg],9
+    mov dword [k_prefetch],12288
+    mov edi,k_flash256_decode
+    mov rsi,[nkv]
+    call launch_ex
+    jmp .fa_merge
+%endif
+.fa_stripes:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],8
     OP_EX k_attn_gate_256_stripes,[nhead],128,56,1024
+.fa_merge:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1

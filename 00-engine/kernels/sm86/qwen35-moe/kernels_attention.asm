@@ -92,6 +92,94 @@
 ; Shared memory, four warps: 2 KiB of staged values per warp, then 1 KiB of
 ; scores per warp at FLASH_SCORES.
 %define FLASH_SCORES 0x2000
+; Score this warp's key tile: R92 and R94 point at the lane's two rows of K.
+%macro FLASH_SCORE 0
+    %assign _i 0
+    %rep 8
+        S_MOV_I (48+_i), 0, CTRL_ALU(1)
+        %assign _i _i+1
+    %endrep
+    ; Load the whole key tile at once. Barrier _b guards FLASH_BUF(_b).
+    %assign _k 0
+    %rep 16
+        %assign _b (_k>>2)
+        %assign _g (FLASH_BUF(_b)+4*(_k&3))
+        S_LDG_E (_g),   R92, (_k*32),    CTRL_WR(_b, 1)
+        S_LDG_E (_g+1), R92, (_k*32+16), CTRL_WR(_b, 1)
+        S_LDG_E (_g+2), R94, (_k*32),    CTRL_WR(_b, 1)
+        S_LDG_E (_g+3), R94, (_k*32+16), CTRL_WR(_b, 1)
+        %assign _k _k+1
+    %endrep
+    %assign _k 0
+    %rep 16
+        %assign _b (_k>>2)
+        %assign _g (FLASH_BUF(_b)+4*(_k&3))
+        S_HMMA_16816_F32 R48, (96+4*_k), (_g), R48, CTRL_WAIT(((_k&3)==0) << _b, 4)
+        S_HMMA_16816_F32 R52, (96+4*_k), (_g+2), R52, CTRL_ALU(4)
+        %assign _k _k+1
+    %endrep
+%endmacro
+%macro FLASH_SCALE 0
+    %assign _i 0
+    %rep 8
+        S_FMUL_I (48+_i), (48+_i), 0x3d800000, CTRL_ALU(1)
+        %assign _i _i+1
+    %endrep
+%endmacro
+; Share the scores, then reduce the group's four tiles in order.
+%macro FLASH_REDUCE 0
+    S_NOP CTRL_ALU(6)
+    S_STS_128 R46, FLASH_SCORES, R48, CTRL_RD(RB120(4), 2)
+    S_STS_128 R46, (FLASH_SCORES+16), R52, CTRL_RD(RB120(4), 2)
+    S_BAR_SYNC CTRL_WAIT(WB120(16), 6)
+    ; Barriers 0 and 1 still guard the pending values: the rest uses 2 to 5.
+    %assign _t 0
+    %rep 4
+        S_ISETP_U32_R CMP_EQ, P4, R38, R39, CTRL_ALU(1)
+        S_LDS_128 R48, R44, (FLASH_SCORES+_t*1024), CTRL_WR(4, 2)
+        S_LDS_128 R52, R44, (FLASH_SCORES+_t*1024+16), CTRL_WR(4, 2)
+        S_NOP CTRL_WAIT(16, 1)
+        FLASH_SOFTMAX
+        S_F32_TO_F16_PACK R56, R49, R48, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R57, R51, R50, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R58, R53, R52, CTRL_ALU(1)
+        S_F32_TO_F16_PACK R59, R55, R54, CTRL_ALU(6)
+        %assign _i 0
+        %rep 4
+            S_STS_128 R30, (_i*512), (FLASH_BUF(_t)+4*_i), CTRL_RD_WAIT(4, (1 << (_t>>1)), 1)
+            %assign _i _i+1
+        %endrep
+        S_BAR_SYNC CTRL_WAIT(16, 6)
+        %assign _i 0
+        %rep 4
+            S_LDSM_16_MT88_4 (FLASH_BUF(_t)+4*_i), R31, (_i*32), CTRL_WR(4+(_i>>1), 1)
+            %assign _i _i+1
+        %endrep
+        %assign _i 0
+        %rep 8
+            S_HMMA_16816_F32 (160+4*_i), R56, (FLASH_BUF(_t)+2*_i), (160+4*_i), CTRL_WAIT(((_i&3)==0) << (4+(_i>>2)), 4)
+            %assign _i _i+1
+        %endrep
+        S_IADD3_I R38, R38, 16, RZ, CTRL_ALU(1)
+        S_BRA .last, PRED_P4, CTRL_ALU(5)
+        %assign _t _t+1
+    %endrep
+%endmacro
+%macro FLASH_LOAD_Q 0
+    ; Each lane owns two adjacent channels of query g and query g+8.
+    %assign _k 0
+    %rep 16
+        S_LDG_E_64 R64, R10, (_k*64), CTRL_WR(0, 1)
+        S_LDG_E_64 R66, R12, (_k*64), CTRL_WR(1, 1)
+        S_LDG_E_64 R68, R10, (_k*64+32), CTRL_WR(2, 1)
+        S_LDG_E_64 R70, R12, (_k*64+32), CTRL_WR(3, 1)
+        S_F32_TO_F16_PACK (96+_k*4), R65, R64, CTRL_WAIT(1, 1)
+        S_F32_TO_F16_PACK (97+_k*4), R67, R66, CTRL_WAIT(2, 1)
+        S_F32_TO_F16_PACK (98+_k*4), R69, R68, CTRL_WAIT(4, 1)
+        S_F32_TO_F16_PACK (99+_k*4), R71, R70, CTRL_WAIT(8, 4)
+        %assign _k _k+1
+    %endrep
+%endmacro
 %macro FLASH256 2
 KERNEL %1
     S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
@@ -168,19 +256,7 @@ KERNEL %1
     S_IMAD_I R46, R47, 64, R44, CTRL_ALU(1)     ; where this warp puts its scores
     S_SHL_I R19, R7, 1, CTRL_ALU(6)             ; bytes per key row
 %endif
-    ; Each lane owns two adjacent channels of query g and query g+8.
-    %assign _k 0
-    %rep 16
-        S_LDG_E_64 R64, R10, (_k*64), CTRL_WR(0, 1)
-        S_LDG_E_64 R66, R12, (_k*64), CTRL_WR(1, 1)
-        S_LDG_E_64 R68, R10, (_k*64+32), CTRL_WR(2, 1)
-        S_LDG_E_64 R70, R12, (_k*64+32), CTRL_WR(3, 1)
-        S_F32_TO_F16_PACK (96+_k*4), R65, R64, CTRL_WAIT(1, 1)
-        S_F32_TO_F16_PACK (97+_k*4), R67, R66, CTRL_WAIT(2, 1)
-        S_F32_TO_F16_PACK (98+_k*4), R69, R68, CTRL_WAIT(4, 1)
-        S_F32_TO_F16_PACK (99+_k*4), R71, R70, CTRL_WAIT(8, 4)
-        %assign _k _k+1
-    %endrep
+    FLASH_LOAD_Q
     S_MOV_R R32, R4, CTRL_ALU(1)
     S_IADD3_I R33, R4, 8, RZ, CTRL_ALU(1)
     S_MOV_R R34, R5, CTRL_ALU(1)
@@ -325,30 +401,7 @@ KERNEL %1
     S_IMIN_U32_R R18, R18, R39, CTRL_ALU(6)
     S_IMAD_WIDE_U32_R R92, R18, R19, R14, CTRL_ALU(1)
     S_IMAD_WIDE_U32_R R94, R18, R19, R16, CTRL_ALU(6)
-    %assign _i 0
-    %rep 8
-        S_MOV_I (48+_i), 0, CTRL_ALU(1)
-        %assign _i _i+1
-    %endrep
-    ; Load the whole key tile at once. Barrier _b guards FLASH_BUF(_b).
-    %assign _k 0
-    %rep 16
-        %assign _b (_k>>2)
-        %assign _g (FLASH_BUF(_b)+4*(_k&3))
-        S_LDG_E (_g),   R92, (_k*32),    CTRL_WR(_b, 1)
-        S_LDG_E (_g+1), R92, (_k*32+16), CTRL_WR(_b, 1)
-        S_LDG_E (_g+2), R94, (_k*32),    CTRL_WR(_b, 1)
-        S_LDG_E (_g+3), R94, (_k*32+16), CTRL_WR(_b, 1)
-        %assign _k _k+1
-    %endrep
-    %assign _k 0
-    %rep 16
-        %assign _b (_k>>2)
-        %assign _g (FLASH_BUF(_b)+4*(_k&3))
-        S_HMMA_16816_F32 R48, (96+4*_k), (_g), R48, CTRL_WAIT(((_k&3)==0) << _b, 4)
-        S_HMMA_16816_F32 R52, (96+4*_k), (_g+2), R52, CTRL_ALU(4)
-        %assign _k _k+1
-    %endrep
+    FLASH_SCORE
     S_ISETP_U32_R CMP_EQ, P4, R18, R39, CTRL_YLD(13)
     S_NOP CTRL_YLD(12)
     ; Load the values of the group's four tiles while the scores are shared.
@@ -370,11 +423,7 @@ KERNEL %1
         %endrep
         %assign _t _t+1
     %endrep
-    %assign _i 0
-    %rep 8
-        S_FMUL_I (48+_i), (48+_i), 0x3d800000, CTRL_ALU(1)
-        %assign _i _i+1
-    %endrep
+    FLASH_SCALE
     S_BRA .scores, PRED_NP4, CTRL_ALU(5)
     %assign _i 0
     %rep 8
@@ -383,42 +432,7 @@ KERNEL %1
         %assign _i _i+1
     %endrep
 .scores:
-    S_NOP CTRL_ALU(6)
-    S_STS_128 R46, FLASH_SCORES, R48, CTRL_RD(RB120(4), 2)
-    S_STS_128 R46, (FLASH_SCORES+16), R52, CTRL_RD(RB120(4), 2)
-    S_BAR_SYNC CTRL_WAIT(WB120(16), 6)
-    ; Barriers 0 and 1 still guard the pending values: the rest uses 2 to 5.
-    %assign _t 0
-    %rep 4
-        S_ISETP_U32_R CMP_EQ, P4, R38, R39, CTRL_ALU(1)
-        S_LDS_128 R48, R44, (FLASH_SCORES+_t*1024), CTRL_WR(4, 2)
-        S_LDS_128 R52, R44, (FLASH_SCORES+_t*1024+16), CTRL_WR(4, 2)
-        S_NOP CTRL_WAIT(16, 1)
-        FLASH_SOFTMAX
-        S_F32_TO_F16_PACK R56, R49, R48, CTRL_ALU(1)
-        S_F32_TO_F16_PACK R57, R51, R50, CTRL_ALU(1)
-        S_F32_TO_F16_PACK R58, R53, R52, CTRL_ALU(1)
-        S_F32_TO_F16_PACK R59, R55, R54, CTRL_ALU(6)
-        %assign _i 0
-        %rep 4
-            S_STS_128 R30, (_i*512), (FLASH_BUF(_t)+4*_i), CTRL_RD_WAIT(4, (1 << (_t>>1)), 1)
-            %assign _i _i+1
-        %endrep
-        S_BAR_SYNC CTRL_WAIT(16, 6)
-        %assign _i 0
-        %rep 4
-            S_LDSM_16_MT88_4 (FLASH_BUF(_t)+4*_i), R31, (_i*32), CTRL_WR(4+(_i>>1), 1)
-            %assign _i _i+1
-        %endrep
-        %assign _i 0
-        %rep 8
-            S_HMMA_16816_F32 (160+4*_i), R56, (FLASH_BUF(_t)+2*_i), (160+4*_i), CTRL_WAIT(((_i&3)==0) << (4+(_i>>2)), 4)
-            %assign _i _i+1
-        %endrep
-        S_IADD3_I R38, R38, 16, RZ, CTRL_ALU(1)
-        S_BRA .last, PRED_P4, CTRL_ALU(5)
-        %assign _t _t+1
-    %endrep
+    FLASH_REDUCE
     S_BRA .group, PRED_PT, CTRL_ALU(5)
 .last:
 %endif
@@ -457,6 +471,170 @@ KERNEL %1
 %endmacro
 FLASH256 k_flash256_half, 1
 FLASH256 k_flash256_half_4w, 4
+
+; Decode with a 256 head dimension, eight heads per KV head and an FP16 cache.
+; One CTA takes one KV head and one of 32 key stripes. The eight heads that
+; share the cache are the query rows, for two batch rows, so each key is read
+; once instead of eight times. Same four-warp scheme as k_flash256_half_4w.
+; A stripe owns every 32nd group of 64 keys, whatever the batch or position, so
+; a query gives the same bits alone or next to another one.
+; k_attn_merge_stripes reduces the records: 256 FP32 values, maximum, sum.
+;     c0[0x160] u64 sq_va, c0[0x168] u64 k_cache_va, c0[0x170] u64 v_cache_va
+;     c0[0x188] u64 state_va ([+4] = u32 start_pos), c0[0x190] u32 nhead
+;     c0[0x194] u32 nkv, c0[0x1a0] u64 records_va, c0[0x1a8] u32 batch
+;     grid = (nkv, ceil(batch / 2), FLASH_STRIPES)
+%define FLASH_STRIPES 32
+%define FLASH_GROUP_KEYS 64
+KERNEL k_flash256_decode
+    S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)         ; KV head
+    S_S2R R2, SR_CTAID_Y, CTRL_WR(2, 1)
+    S_S2R R38, SR_CTAID_Z, CTRL_WR(3, 1)        ; stripe
+    S_MOV_C0 R10, 0x160, CTRL_ALU(1)
+    S_MOV_C0 R11, 0x164, CTRL_ALU(1)
+    S_MOV_C0 R14, 0x168, CTRL_ALU(1)
+    S_MOV_C0 R15, 0x16c, CTRL_ALU(1)
+    S_MOV_C0 R28, 0x170, CTRL_ALU(1)
+    S_MOV_C0 R29, 0x174, CTRL_ALU(1)
+    S_MOV_C0 R12, 0x188, CTRL_ALU(1)
+    S_MOV_C0 R13, 0x18c, CTRL_ALU(1)
+    S_MOV_C0 R22, 0x1a0, CTRL_ALU(1)
+    S_MOV_C0 R23, 0x1a4, CTRL_ALU(1)
+    S_MOV_C0 R6, 0x190, CTRL_ALU(1)
+    S_MOV_C0 R7, 0x194, CTRL_ALU(1)
+    S_MOV_C0 R9, 0x1a8, CTRL_ALU(6)
+    S_LDG_E R39, R12, 4, CTRL_WR(4, 2)          ; start_pos
+    S_SHF_R_U32_I R3, R0, 5, CTRL_WAIT(15, 1)   ; warp = value panel
+    S_LOP3_I R63, R0, 0x63, LOP3_AND, CTRL_ALU(1) ; 0 for a row's first thread
+    S_LOP3_I R0, R0, 31, LOP3_AND, CTRL_ALU(6)  ; lane
+    S_SHF_R_U32_I R4, R0, 2, CTRL_ALU(1)
+    S_LOP3_I R5, R0, 3, LOP3_AND, CTRL_ALU(1)
+    S_SHL_I R2, R2, 1, CTRL_ALU(1)              ; first batch row
+    S_IADD3_I R9, R9, -1, RZ, CTRL_ALU(1)
+    S_IMAD_I R19, R7, 512, RZ, CTRL_ALU(6)      ; bytes per key row
+    S_SHL_I R5, R5, 1, CTRL_ALU(1)              ; pair column
+    S_IADD3_I R8, R2, 1, RZ, CTRL_ALU(6)
+    S_IMIN_U32_R R8, R8, R9, CTRL_ALU(6)        ; second row, or the first again
+    S_IADD3_R R32, R39, R2, RZ, CTRL_WAIT(16, 1) ; query positions
+    S_IADD3_R R33, R39, R8, RZ, CTRL_ALU(6)
+    S_LOP3_I R39, R33, 0xfffffff0, LOP3_AND, CTRL_ALU(1) ; last tile
+    S_IMAD_I R20, R1, 8, R4, CTRL_ALU(6)        ; query head
+    S_IMAD_R R56, R2, R6, R20, CTRL_ALU(1)
+    S_IMAD_R R57, R8, R6, R20, CTRL_ALU(6)
+    S_IMAD_I R58, R56, 256, R5, CTRL_ALU(1)
+    S_IMAD_I R59, R57, 256, R5, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R12, R59, 4, R10, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R10, R58, 4, R10, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R24, R57, 33792, R22, CTRL_ALU(1) ; 32 records per head
+    S_IMAD_WIDE_U32_I R22, R56, 33792, R22, CTRL_ALU(1)
+    S_IMAD_I R58, R38, 1056, RZ, CTRL_ALU(6)
+    S_IMAD_I R58, R3, 256, R58, CTRL_ALU(6)
+    S_IMAD_I R58, R5, 4, R58, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R22, R58, 1, R22, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R24, R58, 1, R24, CTRL_ALU(1)
+    S_IMAD_I R58, R1, 256, R5, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R14, R58, 2, R14, CTRL_ALU(1)
+    S_LOP3_I R58, R0, 7, LOP3_AND, CTRL_ALU(6)
+    S_IMAD_I R58, R58, 8, RZ, CTRL_ALU(6)
+    S_IMAD_I R58, R3, 64, R58, CTRL_ALU(6)
+    S_IMAD_I R58, R1, 256, R58, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R28, R58, 2, R28, CTRL_ALU(1)
+    S_SHF_R_U32_I R61, R0, 3, CTRL_ALU(1)       ; lane's value row
+    S_SHL_I R38, R38, 6, CTRL_ALU(1)            ; stripe's first key
+    S_SHL_I R30, R0, 4, CTRL_ALU(1)
+    S_SHF_R_U32_I R31, R0, 4, CTRL_ALU(1)
+    S_LOP3_I R58, R0, 15, LOP3_AND, CTRL_ALU(6)
+    S_SHL_I R31, R31, 4, CTRL_ALU(6)
+    S_IMAD_I R31, R58, 128, R31, CTRL_ALU(6)
+    S_IMAD_I R30, R3, 2048, R30, CTRL_ALU(1)    ; 2 KiB value stage per warp
+    S_IMAD_I R31, R3, 2048, R31, CTRL_ALU(1)
+    S_SHL_I R44, R0, 5, CTRL_ALU(6)             ; lane's score slot
+    S_IMAD_I R46, R3, 1024, R44, CTRL_ALU(1)    ; where this warp puts its scores
+    S_SHL_I R47, R3, 4, CTRL_ALU(1)             ; warp's first key in a group
+    S_MOV_R R34, R5, CTRL_ALU(1)
+    S_IADD3_I R35, R5, 1, RZ, CTRL_ALU(1)
+    S_IADD3_I R36, R5, 8, RZ, CTRL_ALU(1)
+    S_IADD3_I R37, R5, 9, RZ, CTRL_ALU(1)
+    ; Finite, so that a tile with every key masked leaves the state as it is.
+    S_MOV_I R40, F32_NEG_BIG, CTRL_ALU(1)
+    S_MOV_I R41, F32_NEG_BIG, CTRL_ALU(1)
+    S_MOV_I R42, 0, CTRL_ALU(1)
+    S_MOV_I R43, 0, CTRL_ALU(1)
+    %assign _i 0
+    %rep 32
+        S_MOV_I (160+_i), 0, CTRL_ALU(1)
+        %assign _i _i+1
+    %endrep
+    S_ISETP_U32_R CMP_GT, P5, R38, R39, CTRL_YLD(13)
+    S_BRA .last, PRED_P5, CTRL_ALU(5)
+    FLASH_LOAD_Q
+.group:
+    ; No load may pass the last key: stop the rows there. Their scores are masked.
+    S_IADD3_R R18, R38, R47, RZ, CTRL_ALU(6)
+    S_IADD3_R R20, R18, R4, RZ, CTRL_ALU(6)
+    S_IADD3_I R21, R20, 8, RZ, CTRL_ALU(6)
+    S_IMIN_U32_R R20, R20, R33, CTRL_ALU(1)
+    S_IMIN_U32_R R21, R21, R33, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_R R92, R20, R19, R14, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_R R94, R21, R19, R14, CTRL_ALU(6)
+    FLASH_SCORE
+    S_ISETP_U32_R CMP_GE, P4, R18, R39, CTRL_YLD(13)
+    S_NOP CTRL_YLD(12)
+    %assign _t 0
+    %rep 4
+        %assign _i 0
+        %rep 4
+            S_IADD3_I (88+_i), R38, (_t*16+4*_i), R61, CTRL_ALU(1+(_i==3)*5)
+            %assign _i _i+1
+        %endrep
+        %assign _i 0
+        %rep 4
+            S_IMIN_U32_R (88+_i), (88+_i), R33, CTRL_ALU(1+(_i==3)*5)
+            %assign _i _i+1
+        %endrep
+        %assign _i 0
+        %rep 4
+            S_IMAD_WIDE_U32_R (80+2*_i), (88+_i), R19, R28, CTRL_WAIT((_t!=0)*(_i==0)*WB120(16), (1+(_i==3)*5))
+            %assign _i _i+1
+        %endrep
+        %assign _i 0
+        %rep 4
+            S_LDG_E_128 (FLASH_BUF(_t)+4*_i), (80+2*_i), 0, CTRL_WR_RD_WAIT((_t>>1), RB120(4), 0, 1)
+            %assign _i _i+1
+        %endrep
+        %assign _t _t+1
+    %endrep
+    FLASH_SCALE
+    S_BRA .scores, PRED_NP4, CTRL_WAIT(WB120(16), 5)
+    %assign _i 0
+    %rep 4
+        S_IADD3_R (56+_i), R18, (34+_i), RZ, CTRL_ALU(1+(_i==3)*5)
+        %assign _i _i+1
+    %endrep
+    %assign _i 0
+    %rep 8
+        S_ISETP_U32_R CMP_GT, P0, (56+(_i>>2)*2+(_i&1)), (32+((_i>>1)&1)), CTRL_YLD(13)
+        S_MOV_I (48+_i), 0xff800000, CTRL_ALU(1), PRED_P0
+        %assign _i _i+1
+    %endrep
+.scores:
+    FLASH_REDUCE
+    S_IADD3_I R38, R38, ((FLASH_STRIPES-1)*FLASH_GROUP_KEYS), RZ, CTRL_ALU(6)
+    S_ISETP_U32_R CMP_LE, P5, R38, R39, CTRL_YLD(13)
+    S_BRA .group, PRED_P5, CTRL_ALU(5)
+.last:
+    S_ISETP_U32_I CMP_EQ, P5, R63, 0, CTRL_YLD(13)
+    S_STG_E R22, 1024, R40, CTRL_ALU(2), PRED_P5
+    S_STG_E R22, 1028, R42, CTRL_ALU(2), PRED_P5
+    S_STG_E R24, 1024, R41, CTRL_ALU(2), PRED_P5
+    S_STG_E R24, 1028, R43, CTRL_ALU(2), PRED_P5
+    %assign _i 0
+    %rep 8
+        S_STG_E_64 R22, (_i*32), (160+4*_i), CTRL_ALU(2)
+        S_STG_E_64 R24, (_i*32), (162+4*_i), CTRL_ALU(2)
+        %assign _i _i+1
+    %endrep
+    FINISH
 
 ; A lane owns one score stripe. All eight warps in a head CTA compute identical
 ; coefficients, then each thread reduces one of the 256 output channels.
