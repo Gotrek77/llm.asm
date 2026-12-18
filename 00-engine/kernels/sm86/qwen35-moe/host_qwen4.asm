@@ -92,6 +92,8 @@ ple_prev_snap:  resd 8
 mtp_draft_rounds: resq 1
 mtp_draft_acc:  resq 1
 mtp_samp:       resd 4                  ; tokens drawn from the verified rows
+mtp_rng:        resq 4                  ; rng_state after drawing each of them
+mtp_q_sampled:  resb 1                  ; the queue holds drawn tokens (mtp_rng is valid)
 mtp_sampling:   resb 1                  ; set by decode_and_sample: verify by sampling, not argmax
 s_mtp_eh:       resq 1
 s_mtp_R_last:   resq 1
@@ -1495,6 +1497,13 @@ mtp_sync_before_forward:
     mov [ple_prev],ecx
     mov ecx,[ple_prev_snap+rax*8+4]
     mov [ple_prev+4],ecx
+    cmp byte [mtp_q_sampled],0
+    je .sync_rng_kept
+    ; Drawn tokens past the emitted ones are dropped: rewind the RNG to the last
+    ; emitted draw, so the next turn sees the same RNG as without MTP.
+    mov rcx,[mtp_rng+rax*8]
+    mov [rng_state],rcx
+.sync_rng_kept:
     mov edi,eax
     call mtp_emit_restore_snap
     call flush_graph
@@ -2063,6 +2072,8 @@ mtp_decode_step_and_head:
     add rsi,[logits]
     call sample_logits.from
     mov [mtp_samp+rbx*4],eax
+    mov rcx,[rng_state]
+    mov [mtp_rng+rbx*8],rcx
     cmp ebx,MTP_K
     jae .mtp_drawn
     cmp eax,[tok_end]               ; generation stops there: draw no further row
@@ -2077,8 +2088,10 @@ mtp_decode_step_and_head:
     mov r13d,[mtp_samp+4]
     mov r14d,[mtp_samp+8]
     mov r15d,[mtp_samp+12]
+    mov byte [mtp_q_sampled],1
     jmp .mtp_acc_done
 .mtp_cmp:
+    mov byte [mtp_q_sampled],0
     cmp r12d,[mtp_vtoks+4]
     jne .mtp_acc_done
     mov ebx,1
