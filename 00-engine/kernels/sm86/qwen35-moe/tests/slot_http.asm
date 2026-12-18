@@ -348,6 +348,7 @@ first_id: resd 1
 scores: resd 256
 section .text
 decode_step_and_head.capacity equ fail_gpu
+decode_and_sample equ fail_gpu
 next_option equ fail_gpu
 sys_print_u64 equ fail_gpu
 sys_write_str equ fail_gpu

@@ -1,4 +1,7 @@
-"""Greedy MTP decode must produce the same token IDs as --no-mtp."""
+"""MTP decode must produce the same token IDs as --no-mtp, greedy and sampled.
+
+Sampled MTP draws the verified rows in order with the same RNG, so a fixed seed
+gives the single-token sequence exactly."""
 import argparse
 from pathlib import Path
 import struct
@@ -18,6 +21,7 @@ CASES = [
     (FILLER * 25 + "Continue the story.", 250),
     (FILLER * 60 + "Continue the story.", 250),
 ]
+SAMPLED = ("--temp", "0.7", "--seed", "5", "--top-p", "0.9", "--repeat-penalty", "1.1")
 
 
 def generate(cfg, prompt, count, *options):
@@ -41,23 +45,26 @@ def main():
     failures = 0
     cases = CASES
     mtp_options = ("--mtp",) if cfg.gsq else ()
+    # SM86 decodes one token at a time at T > 0, so GSQ has no sampled verify to check.
+    runs = [("--kv-fp16", ())] if cfg.gsq else [("--kv-fp16", ()), ("--kv-fp32", ()), ("--kv-fp16", SAMPLED)]
     if cfg.gsq:
         cases = CASES[:1] + [CASES[4], (FILLER * 120 + "Continue this story for 500 words.", 128)]
-    for kv in (("--kv-fp16",) if cfg.gsq else ("--kv-fp16", "--kv-fp32")):
+    for kv, sampling in runs:
         for prompt, count in cases:
-            single = generate(cfg, prompt, count, "--no-mtp", kv)
-            mtp = generate(cfg, prompt, count, kv, *mtp_options)
+            single = generate(cfg, prompt, count, "--no-mtp", kv, *sampling)
+            mtp = generate(cfg, prompt, count, kv, *mtp_options, *sampling)
             split = next((i for i, (a, b) in enumerate(zip(single, mtp)) if a != b),
                          min(len(single), len(mtp)) if len(single) != len(mtp) else None)
             ok = single == mtp and len(single) >= 2
             failures += not ok
-            print(f"{'ok  ' if ok else 'FAIL'} {kv} {prompt[:32]!r}: {len(single)}/{len(mtp)} IDs, "
+            mode = "sampled" if sampling else "greedy"
+            print(f"{'ok  ' if ok else 'FAIL'} {kv} {mode} {prompt[:32]!r}: {len(single)}/{len(mtp)} IDs, "
                   f"first difference {split}", flush=True)
             if not ok:
                 # A changing baseline cannot establish a verify-path regression.
                 # Keep the original failure even if a retry happens to match.
-                repeat_single = generate(cfg, prompt, count, "--no-mtp", kv)
-                repeat_mtp = generate(cfg, prompt, count, kv, *mtp_options)
+                repeat_single = generate(cfg, prompt, count, "--no-mtp", kv, *sampling)
+                repeat_mtp = generate(cfg, prompt, count, kv, *mtp_options, *sampling)
                 print(f"     repeat matches: --no-mtp={single == repeat_single}, "
                       f"MTP={mtp == repeat_mtp}", flush=True)
     if cfg.gsq:

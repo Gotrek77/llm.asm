@@ -41,6 +41,7 @@ sys_print_u64:
 sys_write_str:
 success:
 flush_graph:
+decode_and_sample:
 decode_step_and_head:
 .capacity:
 failed:

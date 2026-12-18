@@ -13,6 +13,7 @@ exp_floor:      dq -708.0
 section .bss
 alignb 8
 rng_state:      resq 1
+sample_row:     resq 1                  ; GPU address of the logits row being sampled
 sample_heap:    resq 262144
 sample_mass:    resq 262144
 sample_ids:     resd 262144
@@ -78,8 +79,7 @@ sample_numbers:
     cmp rcx,[max_seq]
     jae decode_step_and_head.capacity
     mov [sample_history+rcx*4],edi
-    call decode_step_and_head
-    call sample_logits
+    call decode_and_sample
     mov [first_id],eax
     mov edi,eax
     call sys_print_u64
@@ -220,7 +220,7 @@ sample_tiles:
     mov [target_pool],rax
     mov dword [grid_y],1
     mov dword [grid_z],1
-    ARG64_AT 0,[logits]
+    ARG64_AT 0,[sample_row]
     lea rax,[r12+TILE_IDS]
     mov [args+8],rax
     mov esi,[vocab]
@@ -270,7 +270,7 @@ sample_tiles:
     call sample_sift
     jmp .select
 .gather:
-    ARG64_AT 0,[logits]
+    ARG64_AT 0,[sample_row]
     lea rax,[r12+TILE_IDS]
     mov [args+8],rax
     mov [args+16],r12
@@ -284,6 +284,10 @@ sample_logits:
     jne resident_result
 .cpu:
 %endif
+    mov rsi,[logits]
+; sample_logits.from: RSI = GPU address of the logits to sample (one vocab row).
+.from:
+    mov [sample_row],rsi
     push r12
     push r13
     push r14
@@ -349,7 +353,7 @@ sample_logits:
     mov [sample_logit_sys],rax
     mov rdi,rax
 .dma:
-    mov rsi,[logits]
+    mov rsi,[sample_row]
     mov rdx,[vocab]
     shl rdx,2
     call gpu_dma_copy
@@ -358,7 +362,7 @@ sample_logits:
 .stage:
 %endif
     mov rdi,[stage]
-    mov rsi,[logits]
+    mov rsi,[sample_row]
     mov rdx,[vocab]
     shl rdx,2
     call gpu_dma_copy
