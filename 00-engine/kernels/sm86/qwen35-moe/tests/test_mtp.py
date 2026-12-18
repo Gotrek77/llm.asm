@@ -1,4 +1,7 @@
-"""Greedy MTP decode must produce the same token IDs as --no-mtp."""
+"""MTP decode must produce the same token IDs as --no-mtp, greedy and sampled.
+
+Sampled MTP draws the verified rows in order with the same RNG, so a fixed seed
+gives the single-token sequence exactly."""
 import argparse
 import subprocess
 
@@ -14,6 +17,7 @@ CASES = [
     (FILLER * 25 + "Continue the story.", 250),
     (FILLER * 60 + "Continue the story.", 250),
 ]
+SAMPLED = ("--temp", "0.7", "--seed", "5", "--top-p", "0.9", "--repeat-penalty", "1.1")
 
 
 def generate(cfg, prompt, count, *options):
@@ -30,14 +34,16 @@ def main():
     p.add_argument("--gpu", type=int, required=True)
     cfg = p.parse_args()
     failures = 0
-    for kv in ("--kv-fp16", "--kv-fp32"):
+    runs = [(kv, ()) for kv in ("--kv-fp16", "--kv-fp32")] + [("--kv-fp16", SAMPLED)]
+    for kv, sampling in runs:
         for prompt, count in CASES:
-            single = generate(cfg, prompt, count, "--no-mtp", kv)
-            mtp = generate(cfg, prompt, count, kv)
+            single = generate(cfg, prompt, count, "--no-mtp", kv, *sampling)
+            mtp = generate(cfg, prompt, count, kv, *sampling)
             split = next((i for i, (a, b) in enumerate(zip(single, mtp)) if a != b), None)
             ok = single == mtp and single
             failures += not ok
-            print(f"{'ok  ' if ok else 'FAIL'} {kv} {prompt[:32]!r}: {len(single)}/{len(mtp)} IDs, "
+            mode = "sampled" if sampling else "greedy"
+            print(f"{'ok  ' if ok else 'FAIL'} {kv} {mode} {prompt[:32]!r}: {len(single)}/{len(mtp)} IDs, "
                   f"first difference {split}", flush=True)
     assert not failures, f"{failures} cases differ"
 

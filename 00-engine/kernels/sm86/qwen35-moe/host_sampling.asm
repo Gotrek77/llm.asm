@@ -78,8 +78,7 @@ sample_numbers:
     cmp rcx,[max_seq]
     jae decode_step_and_head.capacity
     mov [sample_history+rcx*4],edi
-    call decode_step_and_head
-    call sample_logits
+    call decode_and_sample
     mov [first_id],eax
     mov edi,eax
     call sys_print_u64
@@ -209,10 +208,14 @@ sample_logits:
     jne resident_result
 .cpu:
 %endif
+    mov rsi,[logits]
+; sample_logits.from: RSI = GPU address of the logits to sample (one vocab row).
+.from:
     push r12
     push r13
     push r14
     push r15
+    mov r15,rsi                         ; free until the top-k loop
 %ifndef BAREMETAL_BRIDGE
     ; The copy engine writes the logits straight into cached system memory, so the
     ; CPU reads them from RAM. Reading them back through the PCIe BAR ([stage]) cost
@@ -235,7 +238,7 @@ sample_logits:
     mov [sample_logit_sys],rax
     mov rdi,rax
 .dma:
-    mov rsi,[logits]
+    mov rsi,r15
     mov rdx,[vocab]
     shl rdx,2
     call gpu_dma_copy
@@ -244,7 +247,7 @@ sample_logits:
 .stage:
 %endif
     mov rdi,[stage]
-    mov rsi,[logits]
+    mov rsi,r15
     mov rdx,[vocab]
     shl rdx,2
     call gpu_dma_copy

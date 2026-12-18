@@ -21,6 +21,7 @@ usage_error:
 sys_print_u64:
 sys_write_str:
 success:
+decode_and_sample:
 decode_step_and_head:
 .capacity:
     mov edi,99

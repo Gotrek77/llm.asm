@@ -91,6 +91,8 @@ mtp_vtoks:      resd 4
 ple_prev_snap:  resd 8
 mtp_draft_rounds: resq 1
 mtp_draft_acc:  resq 1
+mtp_samp:       resd 4                  ; tokens drawn from the verified rows
+mtp_sampling:   resb 1                  ; set by decode_and_sample: verify by sampling, not argmax
 s_mtp_eh:       resq 1
 s_mtp_R_last:   resq 1
 s_mtp_R_next:   resq 1
@@ -1892,6 +1894,32 @@ mtp_run_static_draft:
     pop rbx
     ret
 
+; decode_and_sample: EDI = input token ID -> EAX = sampled next token ID.
+; Same result as decode_step_and_head followed by sample_logits. At T > 0 Qwen4's
+; MTP draft is checked by sampling the verified rows in order with the same RNG draws,
+; so the tokens match single-token decode for the same seed.
+decode_and_sample:
+    cmp byte [mtp_ready],0
+    je .plain
+    cmp dword [temperature],0
+    je .plain
+    cmp qword [sample_gate],0       ; a gate's state advances with each emitted token
+    jne .plain
+%ifdef RESIDENT_TOP2
+    cmp qword [resident_pairs],0
+    jne .plain
+%endif
+    mov eax,edi
+    cmp rax,[vocab]
+    jae bad_vocab
+    mov byte [mtp_sampling],1
+    call mtp_decode_step_and_head
+    mov byte [mtp_sampling],0
+    ret
+.plain:
+    call decode_step_and_head
+    jmp sample_logits
+
 ; ============================================================================
 ; MTP Speculative Decode: EDI = input token ID -> EAX = next greedy token ID.
 ; ============================================================================
@@ -2013,6 +2041,44 @@ mtp_decode_step_and_head:
     mov r14d,[rdx+0x28]             ; p2
     mov r15d,[rdx+0x2c]             ; p3
     xor ebx,ebx                     ; n_acc = 0
+    cmp byte [mtp_sampling],0
+    je .mtp_cmp
+    ; T > 0: sample row i as single-token decode would after token i of the batch
+    ; (position = pos + 1 + i, draft d_i in the history), and accept draft d_(i+1) only
+    ; if it is the token drawn. Rows are drawn in order and only while the drafts hold,
+    ; so the RNG advances once per emitted token, as without MTP.
+    mov rbp,[position]
+.mtp_row:
+    test ebx,ebx
+    jz .mtp_draw
+    mov eax,[mtp_vtoks+rbx*4]       ; d_i, accepted
+    lea rcx,[rbp+rbx]
+    mov [sample_history+rcx*4],eax
+.mtp_draw:
+    lea rax,[rbp+rbx+1]
+    mov [position],rax
+    mov rsi,[vocab]
+    shl rsi,2
+    imul rsi,rbx
+    add rsi,[logits]
+    call sample_logits.from
+    mov [mtp_samp+rbx*4],eax
+    cmp ebx,MTP_K
+    jae .mtp_drawn
+    cmp eax,[tok_end]               ; generation stops there: draw no further row
+    je .mtp_drawn
+    cmp eax,[mtp_vtoks+4+rbx*4]
+    jne .mtp_drawn
+    inc ebx
+    jmp .mtp_row
+.mtp_drawn:
+    mov [position],rbp
+    mov r12d,[mtp_samp+0]           ; s0..s3 take the place of p0..p3
+    mov r13d,[mtp_samp+4]
+    mov r14d,[mtp_samp+8]
+    mov r15d,[mtp_samp+12]
+    jmp .mtp_acc_done
+.mtp_cmp:
     cmp r12d,[mtp_vtoks+4]
     jne .mtp_acc_done
     mov ebx,1
@@ -2073,6 +2139,11 @@ mtp_decode_step_and_head:
     mov ebx,edi                     ; save tok_0
     call decode_step_and_head.single
     mov r12d,eax                    ; save next_tok
+    cmp byte [mtp_sampling],0
+    je .fb_greedy
+    call sample_logits              ; before blk.40 runs: [logits] holds the trunk row
+    mov r12d,eax
+.fb_greedy:
     mov [mtp_vtoks],ebx
     mov rax,[qmd_pool]
     mov [target_pool],rax

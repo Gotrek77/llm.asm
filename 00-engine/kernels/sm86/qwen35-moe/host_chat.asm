@@ -185,9 +185,10 @@ run_turn:
     cmp rax,[max_seq]
     jae .commit_full
     mov edi,[next_id]
-    call decode_step_and_head
 %if %1
-    call sample_logits
+    call decode_and_sample
+%else
+    call decode_step_and_head
 %endif
     jmp .decode_got
 .commit_last:
