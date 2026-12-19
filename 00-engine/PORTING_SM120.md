@@ -1,8 +1,10 @@
-# NVIDIA Blackwell (`sm120` / RTX 5090, PCI `10de:2b85`) Linux-Static Port
+# NVIDIA Blackwell (`sm120` / RTX 5090 `10de:2b85`, RTX 5090 Laptop `10de:2c58`) Port
 
 Validated on an NVIDIA GeForce RTX 5090 (`GB202`, 32 GB, driver `620.73.04` open kernel module, Ubuntu 26.04 kernel `7.0.0-30`) with zero `libc`, zero `libcuda.so`, zero `nvcc` and zero `ptxas` at build or run time. `nvdisasm` and `ptxas` from CUDA `13.1` were used offline only, to check encodings and to read reference schedules.
 
-Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M), `bin/qwen35` (Qwen3.5 hybrid DeltaNet/MoE pack, Q8_0 and Q4_K_M), `bin/asm-llm-gpu-os` run as a standalone process (dense engine) and the `q4k/test_q4k_bench` kernel suite. `multi-arch` and the bare-metal UEFI driver are not ported.
+Scope: `bin/asm-llm-gpu` (dense Qwen3 engine, Q8_0 and Q4_K_M), `bin/qwen35` (Qwen3.5 hybrid DeltaNet/MoE pack, Q8_0 and Q4_K_M), `bin/asm-llm-gpu-os` run as a standalone process (dense engine) and the `q4k/test_q4k_bench` kernel suite. `multi-arch` is not ported. The bare-metal UEFI path (BM-B M1/M2/M3/M5, `baremetal/drivers/nvidia_gb20x/`) is verified on the desktop RTX 5090 (`GB202`) only; see "Bare-Metal Zero-OS UEFI M5" in §6.
+
+The Linux-static `bin/qwen35` is also verified on an RTX 5090 Laptop GPU (`GB203M`, PCI `10de:2c58`, 24 GB, driver `620.85.02` open kernel module, Linux `7.3`): Qwen3.5-35B-A3B, Qwen3.5-0.8B and Qwen4-35B-A3B with MTP. The build is the same (`-DSASS_SM120`); no code checks the device ID. Results are in "RTX 5090 Laptop" in §5 and in the Qwen4 and MTP notes in §6.
 
 Unlike Ada, Blackwell is not binary compatible with the SM86 pack. The pack keeps one source and is re-encoded at build time:
 
@@ -310,6 +312,18 @@ Per call at pp512 on `Qwen3-0.6B-Q8_0`, O 22.1 -> 15.2 us and down 32.1 -> 20.7 
 
 The first batched reduce read a row pointer one cycle after the `IADD3` that advanced it, so it redid the first half of the rows (nondeterministic output). 3.2's ALU latency of 5 applies; the fix is the stall, not a new rule.
 
+### RTX 5090 Laptop
+
+`GB203M` (`10de:2c58`), 24 GB, driver `620.85.02`, `main` at `55ab00d`, `bin/qwen35 --bench` (two runs, tok/s; Qwen4 with `--ple-gguf`, first run after load discarded):
+
+| Model | pp128 | pp512 | tg64 | tg128 |
+|---|---|---|---|---|
+| Qwen3.5-35B-A3B Q4_K_M | 5,227-5,269 | 8,415-8,546 | 260-262 | 260 |
+| Qwen3.5-0.8B Q8_0 | 27,473-27,486 | 55,557-55,619 | 816-818 | 808-809 |
+| Qwen4-35B-A3B UD-IQ4_XS | 2,310 | 4,620 | 107 | 105 |
+
+`--bench` decodes without MTP. Generating 512 tokens with Qwen4 and MTP (greedy) takes 5.5-5.7 ms/token (175-182 tok/s). Qwen3.5-35B-A3B with `--max-seq 65536` does not fit in 24 GB; the error names the largest `--max-seq` that does.
+
 ### Decode at depth 512
 
 `PROFILE_QMD` over 128 decode tokens after a 512-token prefill: embedding to argmax takes 0.784, 0.852 and 2.476 ms per token on the three models, and the plain build's wall time per token is only 10-16 us longer, so decode is bound by the GPU chain. The LM heads stream weights at 1.69 TB/s (the 5090 peaks at 1.79). One `Qwen3-0.6B-Q8_0` layer moves 16.7 MB in 24.4 us (0.68 TB/s); at the LM head's rate that would take 9.9 us, so each of its five dependent nodes costs about 2.9 us beyond its bytes (launch dependency, ramp and tail on small grids). On the Q4_K_M models `k_rmsnorm_q8_1` is 15% (0.6B) and 7% (4B) of the chain for almost no bytes; Q8_0 fuses the norm into its matvecs. `Qwen3-4B-Q4_K_M` as a whole streams its 2.49 GB per token at 1.0 TB/s.
@@ -403,4 +417,4 @@ Cold-booting `bmb-m5hw` directly from UEFI on the RTX 5090 (no Linux, no Windows
 2. `multi-arch` pack: same `SASS_DEFINES` route plus a latency audit, as `qwen35-moe` got in section 6. `qwen35-moe`: an HMMA prefill path for dense Q4_K tensors (section 6).
 3. Prefill: attention still waits a global round trip per 16-key tile (no prefetch of the next tile). `Qwen3-4B-Q4_K_M` spends 88% of its chain in the FP16 HMMA K-quant GEMMs and needs an int8 path to go further. Why one uncached sysmem read cost a kernel 5 to 11 us is not measured.
 4. Decode: fold `k_rmsnorm_q8_1` into the Q4_K/Q6_K matvecs, as `k_rmsnorm_matvec_q8_0` does for Q8_0 (57 and 73 nodes per token on the Q4_K_M models). The ~2.9 us per dependent node needs fewer nodes or the latch pair in item 1 to overlap a launch with its predecessor's tail. The four-warp Q4_K matvec reaches about 1.0 TB/s against the LM head's 1.69.
-5. Bare-metal `baremetal/drivers/nvidia_gb20x/`: GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00.
+5. Bare-metal on other GB20x chips: `baremetal/drivers/nvidia_gb20x/` (GSP-FMC boot, `0xCEC0`/`0xCAB5`, QMD v05_00) is verified on `GB202` only; the RTX 5090 Laptop (`GB203M`) and the RTX 5080 are untested there.
