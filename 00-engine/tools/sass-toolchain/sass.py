@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble, disassemble, or audit native SM37/SM70/SM86/SM89 instructions on the CPU."""
+"""Assemble, disassemble, or audit native SM37/SM70/SM86/SM89/SM120 instructions on the CPU."""
 import argparse
 from collections import Counter
 from dataclasses import asdict
@@ -17,7 +17,7 @@ import kepler
 import maxwell
 import maxwell_hazards
 
-ARCHES = ["SM37", "SM50", "SM70", "SM86", "SM89"]
+ARCHES = ["SM37", "SM50", "SM70", "SM86", "SM89", "SM120"]
 
 
 def differential(image, arch, executable):

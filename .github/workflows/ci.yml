@@ -146,6 +146,8 @@ jobs:
         run: |
           make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
           make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
+      - name: Verify SM120 (RTX 50xx) kernel encodings
+        run: make -C 00-engine TARGET=nvidia-gb20x TARGET_BIN=bin/nvidia-gb20x verify-sass
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels

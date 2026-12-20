@@ -33,7 +33,7 @@ def operands(ins):
     name = ins.form.name
     f = ins.values
     tensor = name.startswith(("HMMA.", "IMMA.", "QMMA."))
-    load = name.startswith(("LDG.", "LDS"))
+    load = name.startswith(("LDG.", "LDS")) or name == "LDC"
     store = name.startswith(("STG.", "STS"))
     atomic = name.startswith("ATOMG.")
     xu = name.startswith(("F2I.", "F2F.", "I2F.", "I2FP.", "I2IP.", "F2FP.", "FRND.", "DMUL", "DADD", "DFMA", "POPC"))
@@ -54,6 +54,8 @@ def operands(ins):
     if load or store:
         parts = name.split(".")
         width = 4 if "128" in parts else 2 if "64" in parts else 1
+        if "256" in parts:   # LDG.E.EF.EFL2.LTC256B.256 loads two four-register halves
+            width = widths["G"] = 4
         if name.startswith("LDSM."):
             width = int(parts[-1])
         widths["B" if store else "D"] = width
@@ -79,7 +81,7 @@ def operands(ins):
             if value != 255 and width > 1 and (value % width or value + width > 255):
                 malformed.append(f"R{value} is not a valid {width}-register bundle")
             bits = registers(value, width)
-            if key == "D":
+            if key in ("D", "G"):
                 writes |= bits
             else:
                 reads |= bits

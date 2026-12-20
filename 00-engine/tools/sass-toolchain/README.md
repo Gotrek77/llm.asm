@@ -1,4 +1,4 @@
-# SM86 / SM89 / SM37 SASS toolchain
+# SM86 / SM89 / SM120 / SM37 SASS toolchain
 
 Assemble readable kernel source into little-endian 16-byte instructions, disassemble raw code back to editable source, and audit its scheduling on the CPU. The assembler and disassembler use Python 3 and the standard library. The encoding table covers the project's phase 07 and 08 kernels, with 115 operand forms on Ampere and four additional FP8 QMMA forms on Ada. Unsupported encodings produce an error at their byte offset. Kepler (`SM37`, the Tesla K80) has its own codec and source format, described under [SM37](#sm37-kepler-gk210-tesla-k80).
 
@@ -16,6 +16,8 @@ python3 -B sass.py verify ../07-gpu-sass ../08-qwen35-moe --json
 The directory scan reads `.o` and `.bin` files recursively. For NASM host objects it uses GNU `nm` and `objcopy` to identify the SASS symbols and extract only the corresponding part of `.rodata`. It counts host-only objects separately. A raw file has one unnamed image entry, so its audit considers every instruction a potential control-flow entry. An object with symbols is analyzed from each kernel's own entry, with branches constrained to its extent.
 
 Use `--arch SM89` on each command for Ada. The default is `SM86`. The Ada forms include the four E4M3/E5M2 input pairs for `QMMA.16832.F32`, with FP32 accumulation. The test suite includes a machine word emitted by CUDA 12.8 `ptxas -arch=sm_89`. [NVIDIA PTX instruction reference](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
+
+Use `--arch SM120` for Blackwell (RTX 50xx). Global memory operands take a uniform descriptor (`desc[UR8][R4.64+0x10]`), constants load with `LDC`, and `IMNMX` becomes `VIMNMX`. Operand text follows CUDA 13.5 `nvdisasm -b SM120`. `verify` applies the same scoreboard audit as SM86; the SM120 fixed-latency rules are in `kernels/sm86/dense/audit_sass.py --sm120`.
 
 ## Source format
 

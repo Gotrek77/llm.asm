@@ -73,13 +73,14 @@ class Instruction:
         return f"{guard}{name} {operands}".rstrip() + " | " + str(self.control)
 
     def branch_target(self):
-        return int(FIELDS["T"].format(self.values["T"], self.pc), 0)
+        key, = self.form.keys
+        return int(FIELDS[key].format(self.values[key], self.pc), 0)
 
 
 def decode(word, pc, arch="SM86"):
     for form in OPCODES.get(word & 0xfff, ()):
         if arch in form.arches and word & form.fixed == form.base:
-            fields = {k: (word & FIELDS[k].mask) >> FIELDS[k].pos for k in form.keys}
+            fields = {k: FIELDS[k].extract(word) for k in form.keys}
             return Instruction(pc, form, fields, word >> 12 & 15, Control.decode(word))
     raise ValueError(f"{pc:#x}: unknown encoding {word:032x}")
 
@@ -93,6 +94,8 @@ def instructions(data, base=0, arch="SM86"):
 
 def memory_operand(m):
     value = m[1].replace(" ", "")
+    if re.fullmatch(r"UR(?:Z|\d+)", value, re.I):
+        return "[" + value + "]"   # SM120 descriptor
     if not value.startswith(("R", "r")):
         return "[RZ+" + value + "]"
     parts = re.fullmatch(r"(R(?:Z|\d+)(?:\.64)?)([+-].+)?", value, re.I)
@@ -108,7 +111,7 @@ def encode(op, pc, labels, control, arch="SM86"):
         raise ValueError(f"expected instruction, got {op!r}")
     name = m[3].upper()
     operands = re.sub(r"\s*,\s*", ", ", (m[4] or "").strip())
-    if name.startswith(("LD", "ST")):
+    if name.startswith(("LD", "ST")) and name != "LDC":
         operands = re.sub(r"\[([^\]]+)\]", memory_operand, operands)
     guard = 7 if not m[2] or m[2].upper() == "PT" else int(m[2][1])
     if m[1]:
@@ -116,8 +119,11 @@ def encode(op, pc, labels, control, arch="SM86"):
     # nvdisasm selects SHL and MOV aliases for some IMAD operand values.
     if name == "F2FP.F16.F32.PACK_AB":
         name = "F2FP.PACK_AB"
-    if name == "IMAD.SHL.U32":
+    if name == "IMAD.SHL.U32" or name == "IMAD.IADD.U32" and arch == "SM120":
         name = "IMAD.U32"
+    if name == "IADD3" and arch == "SM120":
+        # nvdisasm prints the two unused carry outputs.
+        operands = re.sub(r"^(R(?:Z|\d+)), PT, PT, ", r"\1, ", operands, flags=re.I)
     if name == "MOV":
         dst, sep, src = operands.partition(", ")
         if not sep:
@@ -144,7 +150,7 @@ def encode(op, pc, labels, control, arch="SM86"):
             word |= guard << 12
         for key, token in match.groupdict().items():
             field = FIELDS[key]
-            word |= field.parse(token, pc, labels) << field.pos
+            word |= field.insert(field.parse(token, pc, labels))
         return word
     raise ValueError(f"unknown instruction or operand form {op!r}")
 
