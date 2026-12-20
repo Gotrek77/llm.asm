@@ -1527,7 +1527,22 @@ emit_hc_read:
     xor ecx,ecx
     xor r8d,r8d
     mov r9d,HC_PREFER_4W
+%ifdef HC_DOWN_IMMA
+    mov rax,[r12+tensor.hc_imma]
+    test rax,rax
+    jz .down_plain
+    cmp qword [batch],64
+    jb .down_plain
+    mov [r12+tensor.imma],rax       ; this GEMM only: decode and verify read imma too
     call emit_fast_gemv
+    mov qword [r12+tensor.imma],0
+    jmp .down_done
+.down_plain:
+%endif
+    call emit_fast_gemv
+%ifdef HC_DOWN_IMMA
+.down_done:
+%endif
 
     ; 3. Optional s_hc_inj = sR_norm @ inj_t.T  ([batch, 8192] -> [batch, 4])
     test r14,r14

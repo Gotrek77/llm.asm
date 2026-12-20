@@ -11,6 +11,13 @@
 %define NO_P20_IMMA_64X64
 %endif
 %define MAX_WIDTH 32768
+%ifdef SASS_SM120
+%ifndef NO_HC_DOWN_IMMA
+%define HC_DOWN_IMMA
+%define HC_DOWN_K 8192
+%define HC_DOWN_M 256
+%endif
+%endif
 %ifndef SASS_SM120
 extern k_flash256_qsa, k_flash256_qsa_sparse
 %ifndef SASS_SM120
@@ -973,6 +980,9 @@ graph_alloc:
 .no_kq_fx:
 %endif
     call prepare_imma_weights
+%ifdef HC_DOWN_IMMA
+    call prepare_hc_down_imma
+%endif
 .have_imma:
 %ifdef SASS_SM120
 %ifndef NO_D3_ROUTER_FP16
@@ -9691,6 +9701,75 @@ emit_decode_quant:
     OP_EX k_quant_q8_1_vec,rsi,256,32,1024
 .done:
     ret
+
+%ifdef HC_DOWN_IMMA
+; Planar Q8 copies of the Qwen4 HC down slices (M = 256, K = 8192) for the batched
+; prefill GEMM. They stay out of tensor.imma: decode and the MTP verify must keep
+; running the same four-warp GEMV. emit_hc_read swaps them in at batch >= 64.
+prepare_hc_down_imma:
+    push r12
+    push r13
+    push r14
+    push r15
+    xor r12d,r12d
+    xor r15d,r15d
+    mov r13,extra_tensors
+.size:
+    cmp r12,[extra_tensor_count]
+    jae .sized
+    cmp dword [r13+tensor.type],8
+    jne .size_next
+    cmp dword [r13+tensor.k],HC_DOWN_K
+    jne .size_next
+    cmp dword [r13+tensor.n],HC_DOWN_M
+    jne .size_next
+    inc r15
+    mov [r13+tensor.hc_imma],r15    ; offset plus one distinguishes the first copy
+    dec r15
+    add r15,[r13+tensor.bytes]      ; HC_DOWN_M rows keep it 32-byte aligned
+.size_next:
+    add r13,tensor_size
+    inc r12
+    jmp .size
+.sized:
+    test r15,r15
+    jz .done
+    mov rdi,r15
+    xor esi,esi
+    call alloc_checked
+    mov r14,rax
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    xor r12d,r12d
+    mov r13,extra_tensors
+.pack:
+    mov rax,[r13+tensor.hc_imma]
+    test rax,rax
+    jz .pack_next
+    lea rax,[r14+rax-1]
+    mov [r13+tensor.hc_imma],rax
+    mov [args+0x00],rax
+    mov rax,[r13+tensor.offset]
+    add rax,[weights]
+    mov [args+0x08],rax
+    ARG32_AT 0x10,[r13+tensor.k]
+    ARG32_AT 0x14,[r13+tensor.row]
+    mov dword [grid_y],HC_DOWN_M
+    mov dword [grid_z],1
+    OP_EX k_q8_planar,HC_DOWN_K/256,256,32,1024
+.pack_next:
+    add r13,tensor_size
+    inc r12
+    cmp r12,[extra_tensor_count]
+    jb .pack
+    call flush_graph
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+%endif
 
 ; Each IMMA row holds K signed bytes followed by K/32 FP16 scales.
 prepare_imma_weights:

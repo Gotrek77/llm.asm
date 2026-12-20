@@ -12,6 +12,9 @@ struc tensor
     .offset: resq 1
     .bytes: resq 1
     .imma: resq 1                   ; optional row-planar Q8 copy
+%ifdef SASS_SM120
+    .hc_imma: resq 1                ; Qwen4 HC down planar copy, batched prefill only
+%endif
 endstruc
 section .bss
 tensor_index: resb MAX_TENSORS * tensor_size
@@ -310,6 +313,9 @@ gg_make_slice:
     imul rax,r8
     mov [rcx+tensor.bytes],rax
     mov qword [rcx+tensor.imma],0
+%ifdef SASS_SM120
+    mov qword [rcx+tensor.hc_imma],0
+%endif
     mov rax,rcx
     ret
 ; Parse an in-memory PLE GGUF shard (RDI = base, RSI = byte_size).
