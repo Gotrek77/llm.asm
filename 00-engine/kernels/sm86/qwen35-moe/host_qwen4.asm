@@ -1907,7 +1907,11 @@ mtp_run_static_draft:
 ; Same result as decode_step_and_head followed by sample_logits. At T > 0 Qwen4's
 ; MTP draft is checked by sampling the verified rows in order with the same RNG draws,
 ; so the tokens match single-token decode for the same seed.
+; SM120 only: the SM86 verify head is not shown to be bit-identical to single-token
+; decode (build_mtp_verify_graph clears mtp_verify_snap before it), so SM86 stays
+; single-token at T > 0.
 decode_and_sample:
+%ifdef SASS_SM120
     cmp byte [mtp_ready],0
     je .plain
     cmp dword [temperature],0
@@ -1926,6 +1930,9 @@ decode_and_sample:
     mov byte [mtp_sampling],0
     ret
 .plain:
+%endif
+    ; No mtp_sync_before_forward here: the mode never changes within a turn, so the
+    ; single-token path finds no queued drafts (greedy MTP manages its own queue).
     call decode_step_and_head
     jmp sample_logits
 
