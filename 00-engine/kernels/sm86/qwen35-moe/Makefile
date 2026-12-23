@@ -149,13 +149,10 @@ ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
 	python3 -B tests/test_stream_k_tail.py $(BUILD)/kernels.o
 	python3 -B tests/check_warp_router.py $(BUILD)/kernels.o
 	# Each check builds its own variant in a separate directory.
-	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows test-iq4-walk test-iq4-x4
 endif
 
 $(BUILD)/kernels.o: iq4_walk.inc
-ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
-test-emu: test-iq4-walk
-endif
 .PHONY: test-iq4-walk
 test-iq4-walk: test_dir = $(BUILD)/iq4-walk
 test-iq4-walk:
@@ -173,6 +170,12 @@ test-window-pair:
 	$(MAKE) BUILD=$(joint_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS -DQ4_DOWN_PAIR" all
 	python3 -B tests/test_down_windows.py $(joint_dir)/kernels.o
 	python3 -B tests/test_q4_down_pair.py $(joint_dir)
+
+.PHONY: test-iq4-x4
+test-iq4-x4: test_dir = $(BUILD)/iq4-x4
+test-iq4-x4:
+	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_MOE_WALK -DQ4_MOE_X4" $(test_dir)/qwen35
+	python3 -B tests/test_iq4_walk.py $(test_dir)/kernels.o --x4
 
 .PHONY: test-gguf-ple
 test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)

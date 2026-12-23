@@ -2,6 +2,37 @@
 ; job is (4*expert + ordinal%4, token*topk + rank). A leader reuses both
 ; weight rows for up to four activations and scatters to original slots.
 KERNEL k_q4_moe_group
+%ifdef Q4_MOE_X4
+    ; Y=0 builds route descriptors. Other CTAs transpose independent
+    ; 4x32 activation tiles for the next launch, once per input row.
+    S_S2R R2, SR_CTAID_Y, CTRL_WR(0, 4)
+    S_ISETP_U32_I CMP_EQ, P0, R2, 0, CTRL_WAIT_YLD(1, 13)
+    S_BRA .routes, PRED_P0, CTRL_ALU(5)
+.pack_x4:
+    S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
+    S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)
+    S_IADD3_I R2, R2, -1, RZ, CTRL_ALU(1)
+    S_MOV_C0 R3, 0x174, CTRL_ALU(6)     ; grid X
+    S_IMAD_R R1, R2, R3, R1, CTRL_WAIT(3, 6)
+    S_IMAD_I R1, R1, 128, R0, CTRL_ALU(1)
+    S_MOV_C0 R3, 0x178, CTRL_ALU(1)     ; number of float4 vectors
+    PTR R6, 5
+    PTR R4, 4
+    S_ISETP_U32_R CMP_GE, P0, R1, R3, CTRL_YLD(13)
+    S_EXIT PRED_P0, ALU
+    ; Vector i holds source i + 3*(i & -32) + 32*j for j=0..3.
+    S_LOP3_I R2, R1, 0xffffffe0, LOP3_AND, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R6, R1, 16, R6, CTRL_ALU(5)
+    S_IMAD_I R2, R2, 3, R1, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R4, R2, 4, R4, CTRL_ALU(6)
+    S_LDG_E R8, R4, 0, CTRL_WR(0, 1)
+    S_LDG_E R9, R4, 128, CTRL_WR(0, 1)
+    S_LDG_E R10, R4, 256, CTRL_WR(1, 1)
+    S_LDG_E R11, R4, 384, CTRL_WR(1, 4)
+    S_STG_E_128 R6, 0, R8, CTRL_WAIT(3, 6)
+    S_EXIT PRED_PT, ALU
+.routes:
+%endif
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     PTR                 R4, 0                          ; ids
@@ -111,7 +142,18 @@ KERNEL k_q4_moe_iq4xs_walk
     S_EXIT              PRED_P0, ALU
     S_LOP3_I            R0, R0, 31, LOP3_AND, ALU
     S_MOV_I             R24, 1, ALU
-    S_IADD3_I           R56, R7, 8, RZ, ALU   ; quant byte offset, 8 + (lane & 15)
+%ifdef Q4_MOE_X4
+    ; LDG.128 needs aligned tuples R56:59 and R72:75. Keep the
+    ; quant byte offset and third input pointer outside those tuples.
+    %define GU_OFFSET R60
+    %define GU_THIRD R76
+    %define GU_LANE R61
+%else
+    %define GU_OFFSET R56
+    %define GU_THIRD R72
+    %define GU_LANE R0
+%endif
+    S_IADD3_I           GU_OFFSET, R7, 8, RZ, ALU
     ; Only four tags contribute to this ballot. Stay in their 32-byte sector.
     S_SHL_I             R43, R2, 2, ALU
     S_LOP3_I            R2, R0, 3, LOP3_AND, ALU
@@ -171,7 +213,9 @@ KERNEL k_q4_moe_iq4xs_walk
     S_IMAD_WIDE_U32_I   R70, R13, 4, R6, ALU, PRED_P2
 
     PTR                 R8, 4
-    %define GU_LANE R0
+%ifdef Q4_MOE_X4
+    S_SHL_I             GU_LANE, R0, 2, ALU
+%endif
     S_SHF_R_U32_R       R3, R3, R47, ALU
     S_SHF_R_U32_R       R5, R5, R47, ALU, PRED_P2
     S_IMAD_R            R3, R3, R45, GU_LANE, ALU
@@ -186,7 +230,7 @@ KERNEL k_q4_moe_iq4xs_walk
     S_SHF_R_U32_R       R13, R83, R47, ALU, PRED_P4
     S_IMAD_R            R12, R12, R45, GU_LANE, ALU, PRED_P3
     S_IMAD_R            R13, R13, R45, GU_LANE, ALU, PRED_P4
-    S_IMAD_WIDE_U32_I   R72, R12, 4, R8, ALU, PRED_P3
+    S_IMAD_WIDE_U32_I   GU_THIRD, R12, 4, R8, ALU, PRED_P3
     S_IMAD_WIDE_U32_I   R82, R13, 4, R8, ALU, PRED_P4
     S_MOV_I             R78, 0, ALU
     S_MOV_I             R79, 0, ALU
@@ -218,12 +262,31 @@ KERNEL k_q4_moe_iq4xs_walk
 %endif
 ; One loop per group size. The last load of a three-row group is predicated.
 ; R10..R13 are scratch.
+%ifdef Q4_MOE_X4
+    %assign _x1 56
+    %assign _x3 72
+%else
     %assign _x1 57
     %assign _x3 74
+%endif
 
     ; Four slots per warp. Refill each slot for ib+4 after both FFMAs read x.
     ; Each slot has its own LDG barrier (1..4); shuffles use 0 and 5.
     %macro IQ4GU_LOAD 2
+%ifdef Q4_MOE_X4
+        ; Refill after both projections have consumed lane 3. Barrier
+        ; 1 is waited on before the first FFMA of each four-lane set.
+%if %2 == 0 || %2 == 7
+        S_LDG_E_128     _x1, R8, ((%2 >> 2)*512), CTRL_WR(1, 2)
+%if iq4_span >= 2
+        S_LDG_E_128     R64, R62, ((%2 >> 2)*512), CTRL_WR(1, 2)
+%endif
+%if iq4_span == 4
+        S_LDG_E_128     _x3, GU_THIRD, ((%2 >> 2)*512), CTRL_WR(1, 2)
+        S_LDG_E_128     R84, R82, ((%2 >> 2)*512), CTRL_WR(1, 2), PRED_P4
+%endif
+%endif
+%else
         S_LDG_E         (57 + %1), R8,  (%2)*128, CTRL_WR(1 + %1, 2)
 %if iq4_span >= 2
         S_LDG_E         (64 + %1), R62, (%2)*128, CTRL_WR(1 + %1, 2)
@@ -231,6 +294,7 @@ KERNEL k_q4_moe_iq4xs_walk
 %if iq4_span == 4
         S_LDG_E         (74 + %1), R72, (%2)*128, CTRL_WR(1 + %1, 2)
         S_LDG_E         (84 + %1), R82, (%2)*128, CTRL_WR(1 + %1, 2), PRED_P4
+%endif
 %endif
         S_LDG_E_U8      (32 + %1), R52, (%2)*16,  CTRL_WR(1 + %1, 2)
         S_LDG_E_U8      (36 + %1), R54, (%2)*16,  CTRL_WR(1 + %1, 2)
@@ -248,8 +312,8 @@ KERNEL k_q4_moe_iq4xs_walk
     S_LDG_E             R17, R4, 4, CTRL_WR(0, 2)
     S_LDG_E             R20, R6, 0, CTRL_WR(0, 2)
     S_LDG_E             R21, R6, 4, CTRL_WR(0, 2)
-    S_IMAD_WIDE_U32_I   R52, R56, 1, R4, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R54, R56, 1, R6, CTRL_ALU(3)
+    S_IMAD_WIDE_U32_I   R52, GU_OFFSET, 1, R4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R54, GU_OFFSET, 1, R6, CTRL_ALU(3)
     %assign _j 0
     %rep 4
         IQ4GU_LOAD _j, _j
@@ -314,7 +378,7 @@ KERNEL k_q4_moe_iq4xs_walk
     S_IMAD_WIDE_U32_I   R62, R24, 1024, R62, CTRL_ALU(1)
 %endif
 %if iq4_span == 4
-    S_IMAD_WIDE_U32_I   R72, R24, 1024, R72, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   GU_THIRD, R24, 1024, GU_THIRD, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R82, R24, 1024, R82, CTRL_ALU(1), PRED_P4
 %endif
     S_IADD3_I           R51, R51, -1, RZ, ALU
@@ -362,5 +426,7 @@ KERNEL k_q4_moe_iq4xs_walk
     %endrep
     FINISH
 
+%undef GU_OFFSET
+%undef GU_THIRD
 %unmacro S_SHFL_IDX_R 4-5
 %unmacro IQ4_WALK_REDUCE_PAIR 4

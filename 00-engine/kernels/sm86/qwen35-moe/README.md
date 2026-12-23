@@ -32,6 +32,23 @@ against a stock build at the same chunk size. Grouping can reduce time to
 first token when rows share experts.
 Run `make test-iq4-walk` to check the grouping and outputs on CPU.
 
+With `-DQ4_MOE_WALK -DQ4_MOE_X4`, extra blocks in the grouping launch
+transpose each 4×32 tile of FP32 inputs into 32 four-value vectors.
+Gate and Up reuse those vectors for every route. This trades an extra
+read and write per input for fewer load instructions in the walk.
+The assembler rejects X4 without the walk. To compare with the
+walk above, keep the prompt and chunk size fixed (for example,
+`--prefill-chunk 12 --no-mtp`) and measure time to the first token.
+The single-token decode path is unchanged.
+
+```sh
+make BUILD=build/x4 SASS_DEFINES="-DQ4_MOE_WALK -DQ4_MOE_X4" all
+make test-iq4-x4
+```
+
+The CPU test checks the transpose, route order and FP32 results
+against the scalar path.
+
 Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolution and recurrent state remain FP32. Full attention stores FP16 K and V by default. The 256-channel FP16 attention kernel evaluates complete aligned 16-query tiles with causal HMMA and online softmax. The vector path handles offsets and tails outside that geometry. Both apply the model's partial RoPE and sigmoid gate. For a single query at position 1,024 or later, eight CTAs split the FP16 cache across 32 warps per head, then merge their online softmax results.
 
 Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.

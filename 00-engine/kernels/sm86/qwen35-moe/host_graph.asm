@@ -8197,13 +8197,34 @@ emit_one_layer:
     mov [args+0x10],ebx
     mov esi,ebx
     shr esi,2
+%ifdef Q4_MOE_X4
+    ; One extra CTA per 512 floats, rounded up to a whole grid row.
+    ; The prefill scatter buffer is idle until the walk completes.
+    mov [args+0x14],esi
+    mov rax,[batch]
+    imul rax,[dim]
+    shr rax,2
+    mov [args+0x18],eax
+    dec rax
+    shr rax,7
+    xor edx,edx
+    div esi
+    add eax,2
+    mov [grid_y],eax
+    ARG64_AT 0x20,[sx_norm]
+    ARG64_AT 0x28,[s_moe_out]
+%endif
     OP_EX k_q4_moe_group,rsi,128,32,1024
     ARG64_AT 0x00,[s_exp_cnt]
     mov [args+0x08],ebx
     ARG32_AT 0x0c,[ffwidth]
     WEIGHT_VA 0x10,[r13+EG]
     WEIGHT_VA 0x18,[r13+EU]
+%ifdef Q4_MOE_X4
+    ARG64_AT 0x20,[s_moe_out]
+%else
     ARG64_AT 0x20,[sx_norm]
+%endif
     ARG64_AT 0x28,[sup]
     shr ebx,2
     mov [grid_y],ebx

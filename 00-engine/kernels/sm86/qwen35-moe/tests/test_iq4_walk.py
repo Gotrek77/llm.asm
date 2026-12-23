@@ -56,10 +56,19 @@ class Trace(CheckedMemory):
         return super().write(va, data)
 
 
-def schedule(k, mem, ids, src):
+def schedule(k, mem, ids, src, values):
     jobs = mem.alloc(ids.size * 8)
     params = struct.pack('<QQI', src, jobs, ids.size)
-    k.launch('k_q4_moe_group', (ids.size//4,), 128, params, mem, regs=32, shmem=1024)
+    gx, gy = ids.size//4, 1
+    original = activation = mem.buf(values)
+    if packed:
+        activation = mem.alloc(values.nbytes)
+        gy += (values.size + gx*512 - 1)//(gx*512)
+        params += struct.pack('<II4xQQ', gx, values.size//4, original, activation)
+    k.launch('k_q4_moe_group', (gx, gy), 128, params, mem, regs=27, shmem=1024)
+    if packed:
+        expect = values.reshape(-1, 4, 32).transpose(0, 2, 1)
+        assert mem.read(activation, values.nbytes) == expect.tobytes()
     seen = Counter()
     ref = []
     for slot in np.argsort(ids.ravel(), kind='stable'):
@@ -67,7 +76,7 @@ def schedule(k, mem, ids, src):
         ref.append((4*expert + seen[expert] % 4, slot))
         seen[expert] += 1
     assert mem.read(jobs, ids.size*8) == np.array(ref, '<u4').tobytes()
-    return jobs
+    return jobs, original, activation
 
 
 def check(k, ids, tile, width=2048, hidden=512, experts=256):
@@ -79,9 +88,9 @@ def check(k, ids, tile, width=2048, hidden=512, experts=256):
     m.experts, m.stride, m.vector = experts, hidden * stride, width * 4
     rng = np.random.default_rng(528*n + tile)
     src = m.buf(ids)
-    jobs = schedule(k, m, ids, src)
+    values = rng.standard_normal((n, width)).astype('<f4')
+    jobs, original, m.act = schedule(k, m, ids, src, values)
     m.weights = [m.alloc(m.experts * m.stride) for _ in range(2)]
-    m.act = m.buf(rng.standard_normal((n, width)).astype('<f4'))
     m.end = m.act + n * m.vector
     sup, ref = (m.buf(np.full((ids.size, hidden), np.nan, '<f4')) for _ in range(2))
     slots = np.flatnonzero(ids.ravel() < experts)
@@ -122,7 +131,7 @@ def check(k, ids, tile, width=2048, hidden=512, experts=256):
              for e, c in counts.items() for w in m.weights}
     assert m.reads == reads, (m.reads, reads)
     assert m.tokens == {i: c * len(rows) * m.vector for i, c in Counter(slots//topk).items()}
-    solo = struct.pack('<5Q4I', *m.weights, m.act, ref, src, hidden, width, stride, topk)
+    solo = struct.pack('<5Q4I', *m.weights, original, ref, src, hidden, width, stride, topk)
     if len(slots):
         k.launch('k_moe_gate_up_swiglu_iq4xs', (tiles, topk, n), 128, solo, m, regs=64,
                  shmem=1024, ctas=[(tile, int(s % topk), int(s // topk)) for s in slots])
@@ -134,6 +143,9 @@ def check(k, ids, tile, width=2048, hidden=512, experts=256):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--x4']):
+        raise SystemExit('usage: test_iq4_walk.py KERNELS.O [--x4]')
+    packed = sys.argv[2:] == ['--x4']
     kernels = Kernels.from_object(Path(sys.argv[1]))
     # The first group of expert 255 starts at lane 3 of a four-job slice.
     check(kernels, np.array([1]*3 + [255]*13, '<u4').reshape(2, 8), 0)
@@ -169,4 +181,6 @@ if __name__ == '__main__':
     # Stress the scheduler alone beyond the loader's top-16 limit.
     mem = Trace()
     ids = np.tile(np.arange(32, dtype='<u4'), (15, 1))
-    schedule(kernels, mem, ids, mem.buf(ids))
+    schedule(kernels, mem, ids, mem.buf(ids), np.arange(15*256, dtype='<f4'))
+    if packed:
+        print('FP32x4 transpose and packed walk: OK')
