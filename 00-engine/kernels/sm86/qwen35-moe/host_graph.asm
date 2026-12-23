@@ -1094,6 +1094,15 @@ graph_alloc:
     jmp graph_alloc_frequencies
 allocate_history:
 %endif
+%ifdef Q4_BLOCKS
+%ifdef SASS_SM120
+    %error Q4_BLOCKS requires SM86/89
+%endif
+%ifdef PAGED_KV
+    %error Choose one KV allocator
+%endif
+    call kv_setup
+%endif
     xor r12d,r12d
     lea r13,[layers]
     lea r14,[state_ptrs]
@@ -1114,6 +1123,19 @@ allocate_history:
     mov [r14+8],rax
     jmp .allocated
 .eager:
+%elifdef Q4_BLOCKS
+    cmp qword [r13+QKV],0
+    jne .recurrent
+    call kv_slot
+    mov rdx,[kv_table+rax*8]
+    mov rax,r12
+    shl rax,12
+    add rax,rdx
+    mov [r14],rax
+    add rax,2048
+    mov [r14+8],rax
+    jmp .allocated
+.recurrent:
 %endif
     mov rdi,[kv_bytes]
     mov r15,rdi
@@ -1128,6 +1150,8 @@ allocate_history:
     call alloc_state
     mov [r14+8],rax
 %ifdef PAGED_KV
+.allocated:
+%elifdef Q4_BLOCKS
 .allocated:
 %endif
     inc r12
@@ -1180,6 +1204,11 @@ graph_alloc_frequencies:
     jmp build_decode_graph
 
 clear_state:
+%ifdef Q4_BLOCKS
+    call kv_slot
+    mov edi,eax
+    call kv_release
+%endif
     mov qword [position],0
     mov rdi,[stage]
     xor eax,eax
@@ -6939,6 +6968,7 @@ emit_one_layer:
 
 .fa_attn_dec:
 %ifndef SASS_SM120
+%ifndef Q4_BLOCKS
 %ifndef GSQ_MMQ
     cmp byte [q4_step_sparse],0
     je .fa_not_gqa8
@@ -6983,6 +7013,7 @@ emit_one_layer:
     call launch_ex
     jmp .fa_wo
 .fa_not_gqa8:
+%endif
 %endif
     cmp qword [batch],4
     ja .fa_vector
@@ -9215,6 +9246,11 @@ decode_step_and_head:
     mov rdi,rcx
     call kv_cover
     pop rax
+%elifdef Q4_BLOCKS
+    push rax
+    mov rdi,rcx
+    call kv_blocks_cover
+    pop rax
 %endif
     mov rdx,[state_va]
     mov [rdx],eax                   ; state[0] = token_id
@@ -9306,6 +9342,13 @@ forward:
     push rdx
     mov rdi,rax
     call kv_cover
+    pop rdx
+    pop rsi
+%elifdef Q4_BLOCKS
+    push rsi
+    push rdx
+    mov rdi,rax
+    call kv_blocks_cover
     pop rdx
     pop rsi
 %endif
@@ -9698,4 +9741,6 @@ kv_span: resq 1
 kv_backed: resq 1
 section .text
 %include "kv_cover.inc"
+%elifdef Q4_BLOCKS
+%include "kv_blocks.inc"
 %endif

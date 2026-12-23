@@ -2657,12 +2657,31 @@ KERNEL %1
     S_MOV_C0            R6, 0x170, CTRL_ALU(1)                ; v_cache_va
     S_MOV_C0            R7, 0x174, CTRL_ALU(1)
     S_IMAD_I            R22, R22, 256, R18, CTRL_ALU(6)       ; kh*256 + lane*4
+%ifdef Q4_BLOCKS
+    S_MOV_R             R119, R22, CTRL_ALU(1)                ; lane offset in each plane
+%else
     S_IMAD_WIDE_U32_I   R4, R22, %2, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R22, %2, R6, CTRL_ALU(1)
+%endif
     S_MOV_I             R8, 0, CTRL_ALU(6)                    ; t = 0
     S_NOP               CTRL_WAIT(16, 1)                      ; wait Q0..Q3 load (bar 4)
 
 .apf_lp:
+%ifdef Q4_BLOCKS
+    ; Rebase the four queries together. R8 is the logical key position.
+    S_LOP3_I            R120, R8, 255, LOP3_AND, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_EQ, P0, R120, 0, CTRL_YLD(13)
+    S_BRA               .apf_mapped, PRED_NP0, CTRL_ALU(5)
+    S_MOV_C0            R122, 0x168, CTRL_ALU(1)
+    S_MOV_C0            R123, 0x16c, CTRL_ALU(1)
+    S_SHF_R_U32_I       R120, R8, 8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R122, R120, 8, R122, CTRL_ALU(6)
+    S_LDG_E_64          R4, R122, 0, CTRL_WR(1, 1)
+    S_LDG_E_64          R6, R122, 2048, CTRL_WR(2, 4)
+    S_IMAD_WIDE_U32_I   R4, R119, %2, R4, CTRL_WAIT(6, 1)
+    S_IMAD_WIDE_U32_I   R6, R119, %2, R6, CTRL_ALU(6)
+.apf_mapped:
+%endif
     ; Load K[t] (bar 1) and V[t] (bar 2) ONCE for all 4 queries!
     KV_LOAD4            R16, R4, 0,   CTRL_WR_RD_WAIT(1, 0, 0, 1), %2
     KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %2

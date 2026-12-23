@@ -99,6 +99,23 @@ class SassEmuSelfTest(unittest.TestCase):
         sass_emu.Cta(k, 0, (0, 0, 0), (1, 1, 1), 32, bytes(cbuf), mem, 0x100, 24).run()
         np.testing.assert_array_equal(mem.get(va, np.uint32, 32), np.full(32, 0x3f800000, dtype=np.uint32))
 
+    def test_hmma_f16_packed_accumulate(self):
+        # Every 16-element dot is 8. Use distinct halves and rows in C,
+        # with D aliasing C as in the flash attention value projection.
+        cta = sass_emu.Cta(sass_emu.Kernels(), 0, (0, 0, 0), (1, 1, 1),
+                           32, bytes(512), sass_emu.Memory(), 0, 16)
+        w = cta.warps[0]
+        w.r[0:4] = sass_emu.pack16(1, 1)
+        w.r[4:6] = sass_emu.pack16(0.5, 0.5)
+        w.r[6] = sass_emu.pack16(-1, 2)
+        w.r[7] = sass_emu.pack16(3, -4)
+        w.r[8] = 0xdeadbeef
+        cta.op_HMMA(w, ["16816", "F16"], ["R6", "R0", "R4", "R6"],
+                    w.live, w.live, None)
+        np.testing.assert_array_equal(w.r[6], sass_emu.pack16(7, 10))
+        np.testing.assert_array_equal(w.r[7], sass_emu.pack16(11, 4))
+        np.testing.assert_array_equal(w.r[8], 0xdeadbeef)
+
     def test_sm86_codec_f2fp_pack_ab_spelling(self):
         tc = str(TESTS_DIR.parents[3] / "tools/sass-toolchain")
         if tc not in sys.path:

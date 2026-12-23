@@ -893,7 +893,8 @@ class Cta:
 
     # ------------------------------------------------------------ tensor cores
     def op_HMMA(self, w, m, o, g, mask, ins):
-        assert "16816" in m and "F32" in m, ins.text
+        assert "16816" in m and ("F32" in m or "F16" in m), ins.text
+        packed = "F16" in m
         assert g[w.live].all(), "HMMA needs the full warp"
         d, a, b, c = (int(t.split(".")[0][1:]) if t != "RZ" else None for t in o)
         A = np.zeros((16, 16))
@@ -907,13 +908,22 @@ class Cta:
             for i, k in enumerate([2 * t, 2 * t + 8]):
                 v = w.r[b + i, lane]
                 B[k, gq], B[k + 1, gq] = f16lo(v), f16hi(v)
-            for i, (r, cc) in enumerate([(gq, 2 * t), (gq, 2 * t + 1), (gq + 8, 2 * t), (gq + 8, 2 * t + 1)]):
-                C[r, cc] = f32(w.r[c + i, lane]) if c is not None else 0.0
+            if c is not None:
+                for i, r in enumerate((gq, gq + 8)):
+                    if packed:
+                        v = w.r[c + i, lane]
+                        C[r, 2*t:2*t+2] = f16lo(v), f16hi(v)
+                    else:
+                        C[r, 2*t:2*t+2] = f32(w.r[c+2*i:c+2*i+2, lane])
         D = rn32(A @ B + C)
         for lane in range(WARP):
             gq, t = lane >> 2, lane & 3
-            for i, (r, cc) in enumerate([(gq, 2 * t), (gq, 2 * t + 1), (gq + 8, 2 * t), (gq + 8, 2 * t + 1)]):
-                w.r[d + i, lane] = u32f(D[r, cc])
+            for i, r in enumerate((gq, gq + 8)):
+                pair = D[r, 2*t:2*t+2]
+                if packed:
+                    w.r[d + i, lane] = pack16(*pair)
+                else:
+                    w.r[d+2*i:d+2*i+2, lane] = u32f(pair)
 
     def op_IMMA(self, w, m, o, g, mask, ins):
         assert "16832" in m and "S8" in m, ins.text

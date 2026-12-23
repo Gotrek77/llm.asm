@@ -527,3 +527,55 @@ make BUILD=mixed SASS_DEFINES=-DQ4_MIXED
 python3 -B tests/test_slot_stream.py compare-heads mixed/qwen35 pair/qwen35 \
   -m main.gguf --ple-gguf ple.gguf --gpu 0 --no-think --kv-fp16
 ```
+
+## Reusable KV blocks (SM86/89)
+
+Build with `make BUILD=blocks SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS"`
+and run `--slot-stream --slots 16 --kv-fp16 --no-think`. The allocator
+uses the same slot limit as the scheduler. For single-request use,
+disable MTP with `--no-mtp`. This allocator is exclusive with `PAGED_KV`.
+
+Each 256-token block holds both planes of every attention layer. A stable
+per-slot table allows the decode graph to follow noncontiguous blocks.
+Dense QSA prefill resolves each logical K/V row through its plane table,
+including tail rows whose physical blocks may differ within one tile.
+Masked lanes use a valid table entry and skip the data load. Vector,
+striped, flash and SIMT attention also follow the tables. Indexed models
+reject requests needing 2,052 or more KV rows before admission: sparse
+QSA requires contiguous planes.
+
+A finished or canceled request returns its blocks to the pool after the
+last fence. Live requests never share blocks.
+
+Before reporting ready, the slot server allocates
+`slots * ceil(max_seq / 256)` blocks. Set e.g. `-DQ4_POOL_BLOCKS=64` to
+cap this pool below full capacity. Each block costs
+`256 * 2 * kvwidth * attention_layers * bytes_per_element` bytes.
+The default trades memory for guaranteed capacity. A mapping failure
+exits at startup; no GPU allocation is attempted by block admission.
+The pool retains the reserved blocks until process exit.
+
+In slot mode BEGIN reserves enough blocks for prompt tokens plus the
+generation limit minus one (the final output is never fed back). A failed
+reservation rejects only that BEGIN before touching the table or free list:
+the stream error or zero-count HTTP ACK leaves the live mask unchanged.
+A generous limit can reserve more memory than an early stop needs.
+Standalone inference still grows on demand and exits on allocation failure.
+
+Run `make test-kv-blocks` for allocation, pool exhaustion, retry and peer isolation.
+To exercise the same pressure on a Qwen4 GPU, cap the process at two blocks.
+The test rejects a two-block peer while slot 0 is live, then admits and reuses
+the remaining block for a smaller prompt.
+
+```sh
+make BUILD=cap SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_POOL_BLOCKS=2"
+python3 tests/test_slot_stream.py check-pool ./cap/qwen35 -m "$MODEL" \
+  --ple-gguf "$PLE" --gpu 0 --kv-fp16 --no-think --slots 2 --max-seq 1024
+```
+
+For prefill cost compare `--bench --no-mtp --prefill-chunk 512` on the same
+model and GPU with and without Q4_BLOCKS. The pp128 case fits in one block;
+pp512 crosses the boundary without switching attention algorithms.
+Run `make test-block-attention` for a bitwise comparison of the contiguous
+and paged kernels on shuffled physical pages. It covers FP16 and FP32
+prefill and vector and striped decode without a GPU.

@@ -165,6 +165,14 @@ slot_loop:
     call build_decode_graph
     jmp .allocate
 .scheduler:
+%ifdef Q4_BLOCKS
+    ; Allocate before publishing readiness. BEGIN never calls the driver.
+    mov edi,[max_seq]
+    add edi,255
+    shr edi,8
+    imul edi,[slot_count]
+    call kv_reserve_pool
+%endif
     ; Set up the scheduler only after every slot owns its required GPU resources.
     mov edx,[max_seq]
     lea edi,[rdx+15]
@@ -294,6 +302,17 @@ slot_begin:
     jc slot_reject
     cmp rcx,[max_seq]
     ja slot_reject
+%ifdef Q4_BLOCKS
+    ; The last emitted token is never fed back. Reserve before publishing
+    ; the live bit or replacing a replay entry, outside any queued chain.
+    lea rdi,[rcx-1]
+    push r8
+    call kv_try_cover
+    pop r8
+    jc slot_reject
+    mov rdx,[processed]
+    mov rax,[gen_count]
+%endif
     mov edi,[slot_current]
     mov [slot_left+rdi*8],rax
     bts [slot_live],edi
@@ -541,6 +560,11 @@ slot_release:
     jne .release
     mov dword [slot_owed],0
 .release:
+%endif
+%ifdef Q4_BLOCKS
+    push rdi
+    call kv_release
+    pop rdi
 %endif
     btr [slot_live],edi
     mov esi,edi

@@ -98,6 +98,16 @@ $(BUILD)/slot-prompt: tests/slot_prompt.asm $(BUILD)/qwen35
 	$(ASM) -o $@.o $<
 	ld -static -nostdlib -z noexecstack -e check_slot_prompt -o $@ $@.o $(filter-out $(BUILD)/main.o,$(OBJS)) $(BUILD)/scheduler.o
 
+.PHONY: test-kv-blocks
+test-kv-blocks: test-slots
+	$(MAKE) BUILD=$(BUILD)/demand SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DPAGED_KV -DSERVE_REPLAY" all
+	nasm -Werror -f elf64 -o $(BUILD)/kv-blocks.o tests/test_kv_blocks.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/kv-blocks $(BUILD)/kv-blocks.o
+	$(BUILD)/kv-blocks
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-oom.o tests/slot_oom.asm
+	ld -static -nostdlib -z noexecstack -e oom_start -o $(BUILD)/slot-oom $(BUILD)/slot-oom.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_oom.py $(BUILD)/slot-oom
+
 .PHONY: test-slot-replay
 test-slot-replay: test-slots
 	nasm -Werror -f elf64 -DTRACE_TURNS -I../../../runtime/http-server/ -o $(BUILD)/slot-base.o tests/slot_http.asm
@@ -140,8 +150,15 @@ test-q4-down-pair:
 	$(MAKE) BUILD=$(BUILD)/q4-down-pair SASS_DEFINES=-DQ4_DOWN_PAIR all
 	python3 -B tests/test_q4_down_pair.py $(BUILD)/q4-down-pair
 
-.PHONY: test-emu
-test-emu: test-gpu-sample
+.PHONY: test-emu test-emu-core
+ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
+# The page-table cases build only in flat/ and blocks/.
+test-emu:
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-emu-core test-block-attention
+else
+test-emu: test-emu-core
+endif
+test-emu-core: test-gpu-sample
 	$(MAKE) -C ../dense build/kernels_sm86.o
 	python3 -B -m unittest -v tests/test_sass_emu.py
 ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
@@ -177,6 +194,12 @@ test-iq4-x4:
 	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_MOE_WALK -DQ4_MOE_X4" $(test_dir)/qwen35
 	python3 -B tests/test_iq4_walk.py $(test_dir)/kernels.o --x4
 
+.PHONY: test-block-attention
+test-block-attention:
+	$(MAKE) BUILD=$(BUILD)/flat SASS_DEFINES="" $(BUILD)/flat/kernels.o
+	$(MAKE) BUILD=$(BUILD)/blocks SASS_DEFINES="-DQ4_BLOCKS" $(BUILD)/blocks/kernels.o
+	python3 -B tests/test_blocks.py $(BUILD)/flat $(BUILD)/blocks
+
 .PHONY: test-gguf-ple
 test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
 	$(ASM) -o $(BUILD)/gguf-ple.o $<
@@ -194,7 +217,7 @@ test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 	ld -z noexecstack $(BUILD)/kv-cover.o -o $(BUILD)/kv-cover
 	$(BUILD)/kv-cover
 
-test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt
+test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt test-kv-blocks
 	python3 -m py_compile tests/check_d*_decode.py
 
 .PHONY: test-prefill-ref

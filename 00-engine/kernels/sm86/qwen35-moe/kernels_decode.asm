@@ -2846,6 +2846,13 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R4, R19, 4, R4, CTRL_ALU(1)     ; in_head_ptr
     S_IADD3_R           R20, R3, R2, RZ, CTRL_WAIT(8, 6) ; start_pos + b (wait bar 3)
     ; R20 is the absolute position within this slot, before cache indexing.
+%ifdef Q4_BLOCKS
+    S_SHF_R_U32_I       R34, R20, 8, CTRL_ALU(1)
+    S_LOP3_I            R20, R20, 255, LOP3_AND, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R34, R34, 8, R6, CTRL_ALU(6)
+    S_LDG_E_64          R6, R34, 0, CTRL_WR(4, 4)
+    S_NOP               CTRL_WAIT(16, 1)
+%endif
     S_IMAD_R            R20, R20, R17, RZ, CTRL_ALU(6)  ; (start_pos+b)*kvwidth
     S_IMAD_R            R20, R18, R12, R20, CTRL_ALU(6) ; + kh * hdim
     S_IMAD_WIDE_U32_I   R6, R20, %2, R6, CTRL_ALU(2)     ; out_head_ptr
@@ -3030,6 +3037,13 @@ KERNEL %1
     S_IMAD_WIDE_U32_I   R4, R19, 4, R4, CTRL_ALU(1)
     S_IADD3_R           R20, R3, R2, RZ, CTRL_WAIT(8, 6) ; start_pos + b (wait bar 3)
     ; R20 is the absolute position within this slot, before cache indexing.
+%ifdef Q4_BLOCKS
+    S_SHF_R_U32_I       R34, R20, 8, CTRL_ALU(1)
+    S_LOP3_I            R20, R20, 255, LOP3_AND, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R34, R34, 8, R6, CTRL_ALU(6)
+    S_LDG_E_64          R6, R34, 0, CTRL_WR(4, 4)
+    S_NOP               CTRL_WAIT(16, 1)
+%endif
     S_IMAD_R            R20, R20, R17, RZ, CTRL_ALU(6)
     S_IMAD_R            R20, R18, R12, R20, CTRL_ALU(6)
     S_IADD3_R           R20, R20, R0, RZ, CTRL_ALU(6)
@@ -3164,10 +3178,29 @@ KERNEL %1
     S_IMAD_I            R18, R0, 4, R18, CTRL_ALU(6)
     S_SHL_I             R18, R18, (%3 / 2), CTRL_ALU(6)
     S_IMAD_R            R18, R8, R10, R18, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    ; The warp step (4 or 32) divides the 256-token block. R49 keeps
+    ; the byte offset of the warp's first row within every block.
+    S_MOV_R             R49, R18, CTRL_ALU(6)
+%%kv_lp:
+    S_LOP3_I            R18, R8, 255, LOP3_AND, CTRL_ALU(6)
+    S_ISETP_U32_I       CMP_LT, P0, R18, (4+28*%4), CTRL_YLD(13)
+    S_BRA               %%mapped, PRED_NP0, CTRL_ALU(5)
+    S_MOV_C0            R50, 0x168, CTRL_ALU(1)
+    S_MOV_C0            R51, 0x16c, CTRL_ALU(1)
+    S_SHF_R_U32_I       R18, R8, 8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I   R50, R18, 8, R50, CTRL_ALU(6)
+    S_LDG_E_64          R4, R50, 0, CTRL_WR(1, 1)
+    S_LDG_E_64          R6, R50, 2048, CTRL_WR(2, 4)
+    S_IMAD_WIDE_U32_I   R4, R49, 1, R4, CTRL_WAIT(6, 1)
+    S_IMAD_WIDE_U32_I   R6, R49, 1, R6, CTRL_ALU(6)
+%%mapped:
+%else
     S_IMAD_WIDE_U32_I   R4, R18, 1, R4, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R6, R18, 1, R6, CTRL_ALU(6)
 
 %%kv_lp:
+%endif
     KV_LOAD4            R16, R4, 0, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3
 %if %2 == 256
     KV_LOAD4            R20, R4, 512, CTRL_WR_RD_WAIT(1, 0, 0, 1), %3

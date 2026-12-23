@@ -226,17 +226,25 @@ KERNEL %1
 .kh_done:
     S_IMAD_I R32, R8, 256, R5, CTRL_ALU(6)
     S_IMAD_R R32, R4, R7, R32, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R R92, R32, CTRL_ALU(1)     ; lane's first K element in each page
+%else
     S_IMAD_WIDE_U32_I R14, R32, 2, R14, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R16, R7, 16, R14, CTRL_ALU(1)
+%endif
     S_SHF_R_U32_I R32, R0, 3, CTRL_ALU(1)
     S_LOP3_I R33, R0, 7, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I R33, R33, 8, R3, CTRL_ALU(6)
     S_IMAD_I R33, R8, 256, R33, CTRL_ALU(6)
     S_IMAD_R R32, R32, R7, R33, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R R93, R32, CTRL_ALU(1)     ; lane's first V element in each page
+%else
     S_IMAD_WIDE_U32_I R80, R32, 2, R80, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R82, R7, 8, R80, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R84, R7, 16, R80, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R86, R7, 24, R80, CTRL_ALU(1)
+%endif
     S_SHL_I R30, R0, 4, CTRL_ALU(1)
     S_SHF_R_U32_I R31, R0, 4, CTRL_ALU(1)
     S_LOP3_I R32, R0, 15, LOP3_AND, CTRL_ALU(6)
@@ -260,6 +268,26 @@ KERNEL %1
         %assign _i _i+1
     %endrep
 .tile:
+%ifdef Q4_BLOCKS
+    ; 16-key tiles never straddle a 256-row page. Reload both planes at
+    ; page boundaries only. Keep the same HMMA and softmax reduction order.
+    S_LOP3_I R94, R38, 255, LOP3_AND, CTRL_ALU(6)
+    S_ISETP_U32_I CMP_EQ, P0, R94, 0, CTRL_YLD(13)
+    S_BRA .mapped, PRED_NP0, CTRL_ALU(5)
+    S_MOV_C0 R94, 0x168, CTRL_ALU(1)
+    S_MOV_C0 R95, 0x16c, CTRL_ALU(1)
+    S_SHF_R_U32_I R88, R38, 8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R94, R88, 8, R94, CTRL_ALU(6)
+    S_LDG_E_64 R14, R94, 0, CTRL_WR(0, 1)
+    S_LDG_E_64 R80, R94, 2048, CTRL_WR(1, 4)
+    S_IMAD_WIDE_U32_I R14, R92, 2, R14, CTRL_WAIT(3, 1)
+    S_IMAD_WIDE_U32_I R80, R93, 2, R80, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R16, R7, 16, R14, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R82, R7, 8, R80, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R84, R7, 16, R80, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R86, R7, 24, R80, CTRL_ALU(6)
+.mapped:
+%endif
     ; Stage 16 rows x 64 FP16 values while the warp multiplies Q by K.
     %assign _i 0
     %rep 4
@@ -563,6 +591,25 @@ FLASH256 k_flash256_half
     S_MOV_I %2, 0xff800000, CTRL_ALU(1), PRED_P1
 %endmacro
 
+%ifdef Q4_BLOCKS
+; Resolve a dense QSA logical row through a per-layer K or V table.
+; A padded lane must not fetch an unleased page, even for a masked LDG.
+; Only the dense QSA families are reachable: kv_try_cover refuses
+; indexed sequences before sparse dispatch. In dense single-warp QSA,
+; registers 218:219 are free for the K/V offsets instead of a pool list.
+; %1 result pair, %2 row (clobbered), %3 table, %4 head + lane in
+; half elements, %5 scratch pair, %6 invalid predicate. R7 = row stride.
+%macro QSA_BLOCK_ADDR 6
+    S_MOV_I %2, 0, CTRL_ALU(6), %6
+    S_SHF_R_U32_I %5, %2, 8, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I %5, %5, 8, %3, CTRL_ALU(6)
+    S_LDG_E_64 %5, %5, 0, CTRL_WR(5, 1)
+    S_LOP3_I %2, %2, 255, LOP3_AND, CTRL_ALU(6)
+    S_IMAD_R %2, %2, R7, %4, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I %1, %2, 2, %5, CTRL_WAIT(32, 6)
+%endmacro
+%endif
+
 %macro QSA_SUBTILE_QK 1-2 0
     ; Compute 16-key sub-tile Q@K^T at base pos = R38 + %1 into R48..R55 (%2: 0=dense, 1=sparse).
     S_IADD3_I 201, R38, %1, RZ, CTRL_ALU(6)
@@ -572,16 +619,24 @@ FLASH256 k_flash256_half
     %else
         QSA_KV_ROW_SPARSE R14, P4, 201
     %endif
+%ifdef Q4_BLOCKS
+    QSA_BLOCK_ADDR R14, R14, 208, 218, 202, PRED_NP4
+%else
     S_IMAD_R R14, R14, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R14, R14, 2, 208, CTRL_ALU(6)
+%endif
     S_IADD3_I 201, 201, 8, RZ, CTRL_ALU(6)
     %if %2 == 0
         QSA_KV_ROW R16, P5, 201
     %else
         QSA_KV_ROW_SPARSE R16, P5, 201
     %endif
+%ifdef Q4_BLOCKS
+    QSA_BLOCK_ADDR R16, R16, 208, 218, 202, PRED_NP5
+%else
     S_IMAD_R R16, R16, R7, RZ, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R16, R16, 2, 208, CTRL_ALU(6)
+%endif
     %assign _i 0
     %rep 8
         S_MOV_I (48+_i), 0, CTRL_ALU(1)
@@ -631,8 +686,12 @@ FLASH256 k_flash256_half
         %else
             QSA_KV_ROW_SPARSE (80+2*_i), P4, 201
         %endif
+%ifdef Q4_BLOCKS
+        QSA_BLOCK_ADDR (80+2*_i), (80+2*_i), 210, 219, 202, PRED_NP4
+%else
         S_IMAD_R (80+2*_i), (80+2*_i), R7, RZ, CTRL_ALU(6)
         S_IMAD_WIDE_U32_I (80+2*_i), (80+2*_i), 2, 210, CTRL_ALU(6)
+%endif
         S_MOV_I (64+4*_i), 0, CTRL_ALU(1)
         S_MOV_I (65+4*_i), 0, CTRL_ALU(1)
         S_MOV_I (66+4*_i), 0, CTRL_ALU(1)
@@ -757,12 +816,20 @@ KERNEL %1
 .qsa_kh_done:
     ; Immutable K_base (208:209) = k_cache + (kh*256 + R5)*2
     S_IMAD_I R32, R8, 256, R5, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R 218, R32, CTRL_ALU(6)
+%else
     S_IMAD_WIDE_U32_I 208, R32, 2, 208, CTRL_ALU(6)
+%endif
     ; Immutable V_base (210:211) = v_cache + (kh*256 + R3 + (lane&7)*8)*2
     S_LOP3_I R33, R0, 7, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I R33, R33, 8, R3, CTRL_ALU(6)
     S_IMAD_I R33, R8, 256, R33, CTRL_ALU(6)
+%ifdef Q4_BLOCKS
+    S_MOV_R 219, R33, CTRL_ALU(6)
+%else
     S_IMAD_WIDE_U32_I 210, R33, 2, 210, CTRL_ALU(6)
+%endif
 
     ; Shared memory offsets for V staging (identical to k_flash256_half)
     S_SHL_I R30, R0, 4, CTRL_ALU(1)
@@ -1174,9 +1241,14 @@ FLASH256_QSA_KERNEL k_flash256_qsa_sparse, 1
     ; into SMEM[0..0x1FFF] (4 strips x 2048 B, XOR-swizzled via R25) + BAR_SYNC.
     S_LDS R30, R29, (0x2020 + %2*4), CTRL_WR(0, 1)      ; kv_row
     S_LDS R31, R29, (0x20A0 + %2*4), CTRL_WR(1, 2)      ; kv_valid
+%ifdef Q4_BLOCKS
+    S_ISETP_U32_I CMP_NE, P4, R31, 0, CTRL_WAIT_YLD(3, 13)
+    QSA_BLOCK_ADDR R32, R30, %1, 226, 224, PRED_NP4
+%else
     S_IMAD_R R30, R30, R7, RZ, CTRL_WAIT(1, 6)          ; kv_row * kvwidth
     S_IMAD_WIDE_U32_I R32, R30, 2, %1, CTRL_ALU(1)      ; base + kv_row*kvwidth*2
     S_ISETP_U32_I CMP_NE, P4, R31, 0, CTRL_WAIT_YLD(2, 13)
+%endif
     %assign _z 64
     %rep 16
         S_MOV_I _z, 0, CTRL_ALU(1)
@@ -1462,8 +1534,12 @@ KERNEL %1
     S_SHL_I       R29, R32, 2, CTRL_ALU(1)              ; row_ld * 4 (for kv_row/valid LDS)
     S_IMAD_I      R34, R1, 256, RZ, CTRL_ALU(6)         ; kh * 256
     S_IMAD_I      R34, R33, 8, R34, CTRL_ALU(6)         ; kh*256 + chunk*8 (fp16 elems)
+%ifdef Q4_BLOCKS
+    S_MOV_R 226, R34, CTRL_ALU(1)
+%else
     S_IMAD_WIDE_U32_I R8,  R34, 2, R8,  CTRL_ALU(1)
     S_IMAD_WIDE_U32_I R10, R34, 2, R10, CTRL_ALU(1)
+%endif
 
     ; XOR-swizzled SMEM store offset R25 = row_ld*128 + (chunk ^ (row_ld & 7))*16
     S_LOP3_I R35, R32, 7, LOP3_AND, CTRL_ALU(6)
