@@ -45,6 +45,8 @@ pm1b: resw 1
 slp_a: resb 1
 slp_b: resb 1
 have_s5: resb 1
+reset_val: resb 1                       ; the FADT's reset register: write this
+reset_port: resw 1                      ; to this I/O port, 0: none
 draw_enabled: resb 1
 probe_frame: resq 1
 fw_frame_count: resq 1

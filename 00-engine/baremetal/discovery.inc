@@ -119,6 +119,19 @@ discover_acpi:
     ja .pm1
     mov [timer_port],ax
 .pm1:
+    cmp dword [rsi+4],129
+    jb .no_reset
+    test dword [rsi+112],1<<10          ; RESET_REG_SUP
+    jz .no_reset
+    cmp byte [rsi+116],1                ; in I/O space
+    jne .no_reset
+    mov rax,[rsi+120]
+    cmp rax,65535
+    ja .no_reset
+    mov [reset_port],ax
+    mov al,[rsi+128]
+    mov [reset_val],al
+.no_reset:
     mov eax,[rsi+64]
     cmp eax,65535
     ja fail

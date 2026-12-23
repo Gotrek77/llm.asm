@@ -1320,15 +1320,38 @@ clear_screen:
 show_help:
     say help_msg
     ret
+; As the firmware says in the FADT (Linux does the same), else the chipset's
+; reset register. The keyboard controller comes after them: on some boards its
+; reset stops the CPU without restarting the machine. Last, a triple fault.
 reboot:
-    mov dx,0x64
-.wait:
-    in al,dx
-    test al,2
-    jnz .wait
-    mov al,0xfe
+    cli
+    mov dx,[reset_port]
+    test dx,dx
+    jz .chipset
+    mov al,[reset_val]
     out dx,al
-    jmp halt
+    call .wait
+.chipset:
+    mov dx,0xcf9
+    mov al,2
+    out dx,al
+    mov al,6
+    out dx,al
+    call .wait
+    mov al,0xfe
+    out 0x64,al
+    call .wait
+    push rcx
+    push rcx
+    lidt [rsp]
+    int3
+.wait:                                  ; about a second -> ecx = 0
+    mov ecx,1000000
+.next:
+    in al,0x80
+    dec ecx
+    jnz .next
+    ret
 poweroff:
     cmp byte [have_s5],1
     jne .unsupported
