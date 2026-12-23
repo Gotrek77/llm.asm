@@ -11,8 +11,11 @@
 ; writes the form the consumer's row reads; when no row writes it, a
 ; conversion row (OP_QUANT) is inserted. Shared scratch forms belong to one
 ; activation at a time. An op that a pack row fuses with the next op
-; (PE_FUSE) is held until the next call: if a fused row matches the pair it
-; runs as one launch, else alone.
+; (PE_FUSE) is held until the next call, and the calls after it while a
+; row could still take them (up to four more of one op: the qwen35
+; engine's Q8_0 projections of one input in one launch): the longest
+; run a fused row matches runs as one launch, the first call alone when
+; none does, and the calls left over are recorded again.
 ;
 ; Nothing here is NVIDIA's: launch slots, launch descriptors, chains and
 ; submits are the encoder's (encoders/qmd3.asm: enc_*).
@@ -24,6 +27,7 @@ default rel
 
 %define MAX_ACTS        96
 %define CBUF_BYTES      768
+%define MAX_FOL         4               ; followers a fused row takes at most (PE_FUSE)
 
 ; act record
 %define AC_VA           0
@@ -143,37 +147,41 @@ ops_record:
     call flush_readers
     test rax,rax
     jnz .fail
-    ; a call held for fusion: one fused row for the pair, or alone
+    ; calls held for fusion: this one joins them while a row could take it
+    ; (and the run is out once no row could take more), or they go first
+.pend:
     cmp dword [rel g_pending],0
     je .nopend
-    mov dword [rel g_pending],0
-    mov eax,[rel g_fopa+OPA_ROWS]       ; the held call's rows pick its rows
-    mov [rel ops_ctx+OC_B],eax
+    mov rdi,r12
+    mov esi,[rel g_pending]             ; it would be follower g_pending
+    call chain_fits
+    test eax,eax
+    jz .resolve
+    mov eax,[rel g_pending]
+    imul eax,eax,OPA_SIZE
     lea rdi,[rel g_fopa]
-    xor esi,esi
-    mov edx,[r12+OPA_OP]
-    mov rcx,r12
-    call select
-    test rax,rax
-    jz .alone
-    mov r13,rax
-    lea rdi,[rel g_fopa]
-    mov rsi,r13
-    call ready_inputs
-    test rax,rax
-    jnz .fail
-    mov rdi,r13
-    lea rsi,[rel g_fopa]
-    mov rdx,r12
-    call emit
+    add rdi,rax
+    mov rsi,r12
+    mov ecx,OPA_SIZE
+    rep movsb
+    inc dword [rel g_pending]
+    mov rdi,r12
+    mov esi,[rel g_pending]             ; a further follower?
+    call chain_fits
+    test eax,eax
+    jnz .held
+    call chain_resolve
     jmp .ret
-.alone:
-    lea rdi,[rel g_fopa]
-    call record_one
+.held:
+    xor eax,eax
+    jmp .ret
+.resolve:
+    call chain_resolve
     test rax,rax
     jnz .fail
     mov eax,[r12+OPA_ROWS]
     mov [rel ops_ctx+OC_B],eax
+    jmp .pend                           ; the run's leftovers may hold again
 .nopend:
     ; an op the pack may fuse with the next: held
     mov rdi,r12
@@ -280,6 +288,132 @@ record_one:
 .fail:
     mov rax,-1
 .ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; chain_fits(rdi = a call, esi = n) -> eax 1 when a fused row of the first
+; held call's op takes the call's op as its followers, n of them at least
+chain_fits:
+    push rbx
+    push r12
+    push r13
+    push qword [rel ops_ctx+OC_B]
+    mov r12,rdi
+    mov r13d,esi
+    mov eax,[rel g_fopa+OPA_ROWS]       ; the first call's rows pick its rows
+    mov [rel ops_ctx+OC_B],eax
+    lea rbx,[rel pack_table]
+.l: lea rax,[rel pack_table_end]
+    cmp rbx,rax
+    jae .no
+    mov eax,[rel g_fopa+OPA_OP]
+    cmp [rbx+PE_OP],eax
+    jne .n
+    mov eax,[rbx+PE_FUSE]
+    test eax,eax
+    jz .n
+    movzx ecx,al
+    cmp ecx,[r12+OPA_OP]
+    jne .n
+    shr eax,8
+    and eax,3
+    inc eax                             ; followers the row takes
+    cmp eax,r13d
+    jb .n
+    lea rdi,[rel g_fopa]
+    mov rsi,rbx
+    call row_base_match
+    test eax,eax
+    jnz .r
+.n: add rbx,PE_SIZE
+    jmp .l
+.no:
+    xor eax,eax
+.r: pop qword [rel ops_ctx+OC_B]
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; chain_resolve() -> rax 0 | -1: the held calls out: the first with the
+; longest run of its followers a fused row matches, or alone; the calls
+; after that run recorded again (they may start a run of their own)
+chain_resolve:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp,MAX_FOL * OPA_SIZE + 8
+    mov r12d,[rel g_pending]
+    dec r12d                            ; followers
+    mov dword [rel g_pending],0
+    mov eax,[rel g_fopa+OPA_ROWS]
+    mov [rel ops_ctx+OC_B],eax
+    mov r13d,r12d                       ; the run tried: k followers
+.try:
+    test r13d,r13d
+    jz .alone
+    lea rdi,[rel g_fopa]
+    xor esi,esi
+    mov edx,[rel g_fopa+OPA_SIZE+OPA_OP]
+    lea eax,[r13-1]
+    shl eax,8
+    or edx,eax
+    lea rcx,[rel g_fopa+OPA_SIZE]
+    call select
+    test rax,rax
+    jnz .fused
+    dec r13d
+    jmp .try
+.fused:
+    mov rbx,rax
+    lea rdi,[rel g_fopa]
+    mov rsi,rbx
+    call ready_inputs
+    test rax,rax
+    jnz .r
+    mov [rel g_nfol],r13d
+    mov rdi,rbx
+    lea rsi,[rel g_fopa]
+    lea rdx,[rel g_fopa+OPA_SIZE]
+    call emit
+    test rax,rax
+    jnz .r
+    jmp .rest
+.alone:
+    lea rdi,[rel g_fopa]
+    call record_one
+    test rax,rax
+    jnz .r
+.rest:
+    ; followers k+1 .. n, recorded again from a copy
+    sub r12d,r13d
+    jz .ok
+    mov r14d,r12d
+    lea esi,[r13+1]
+    imul esi,esi,OPA_SIZE
+    lea rax,[rel g_fopa]
+    add rsi,rax
+    mov rdi,rsp
+    imul ecx,r12d,OPA_SIZE
+    rep movsb
+    xor ebx,ebx
+.again:
+    cmp ebx,r14d
+    jae .ok
+    imul edi,ebx,OPA_SIZE
+    add rdi,rsp
+    call ops_record
+    test rax,rax
+    jnz .r
+    inc ebx
+    jmp .again
+.ok:
+    xor eax,eax
+.r: add rsp,MAX_FOL * OPA_SIZE + 8
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -437,6 +571,8 @@ ready_inputs:
     mov edi,[r12+OPA_IN]
     cmp edi,NO_ACT
     je .ok
+    mov [rel g_rd_opa],r12              ; (a conversion's writer sees its reader)
+    mov [rel g_rd_row],rbx
     mov esi,edx
     mov edx,[r12+OPA_K]
     call ensure_fmt
@@ -626,6 +762,10 @@ ensure_fmt:
     mov [rsp+OPA_K],r15d
     mov eax,[rel ops_ctx+OC_B]
     mov [rsp+OPA_ROWS],eax
+    mov rax,[rel g_rd_opa]
+    mov [rsp+QTA_READER],rax
+    mov rax,[rel g_rd_row]
+    mov [rsp+QTA_READER+8],rax
     mov rdi,r14
     mov rsi,rsp
     xor edx,edx
@@ -854,8 +994,9 @@ row_base_match:
     ret
 
 ; ---------------------------------------------------------------------------
-; emit(rdi = row, rsi = OPA, rdx = second OPA of a fused row or 0) -> rax 0
-; | -1: the row's launch(es) into the current graph, its forms noted
+; emit(rdi = row, rsi = OPA, rdx = the calls a fused row takes after it, in
+; a row (g_nfol of them), or 0) -> rax 0 | -1: the row's launch(es) into the
+; current graph, its forms noted
 ; ---------------------------------------------------------------------------
 emit:
     push rbx
@@ -881,13 +1022,19 @@ emit:
     mov [r12+OPA_FMT],eax
     test r14,r14
     jz .slots
+    mov ebp,[rel g_nfol]
     lea rdi,[rel e_opa2]
     mov rsi,r14
-    mov ecx,OPA_SIZE
+    imul ecx,ebp,OPA_SIZE
     rep movsb
     lea r14,[rel e_opa2]
-    mov rdi,r14
+    mov r13,r14
+.rv:
+    mov rdi,r13
     call resolve_vas
+    add r13,OPA_SIZE
+    dec ebp
+    jnz .rv
 .slots:
     mov edi,[rbx+PE_SLOTS]
     test edi,edi
@@ -945,10 +1092,15 @@ emit:
     call note_forms
     test r14,r14
     jz .done
+    mov ebp,[rel g_nfol]
+.nf:
     mov rdi,r14
     mov esi,FMT_F32
     mov edx,[r14+OPA_OP]
     call note_forms
+    add r14,OPA_SIZE
+    dec ebp
+    jnz .nf
 .done:
     call enc_maybe_split                ; the GPU may start on what is recorded
     xor eax,eax
@@ -1102,13 +1254,13 @@ ops_settle:
     push rbx
     push r12
     sub rsp,8
-    cmp dword [rel g_pending],0
+.pend:
+    cmp dword [rel g_pending],0         ; (the run's leftovers may hold again)
     je .fl0
-    mov dword [rel g_pending],0
-    lea rdi,[rel g_fopa]
-    call record_one
+    call chain_resolve
     test rax,rax
     jnz .ret
+    jmp .pend
 .fl0:
     xor r12d,r12d
 .fl:
@@ -1181,11 +1333,15 @@ ops_ctx:        resb OC_SIZE
 g_acts:         resb MAX_ACTS * AC_SIZE
 alignb 16
 e_opa:          resb OPA_SIZE
-e_opa2:         resb OPA_SIZE
-g_fopa:         resb OPA_SIZE
+e_opa2:         resb MAX_FOL * OPA_SIZE
+g_fopa:         resb (1 + MAX_FOL) * OPA_SIZE   ; calls held for fusion
 alignb 8
 g_nacts:        resd 1
-g_pending:      resd 1
+g_pending:      resd 1                          ; how many
+g_nfol:         resd 1                          ; emit's followers
+alignb 8
+g_rd_opa:       resq 1                          ; ready_inputs' call and row
+g_rd_row:       resq 1
 g_own_q81:      resd 1
 g_own_f16p:     resd 1
 g_own_q8b:      resd 1

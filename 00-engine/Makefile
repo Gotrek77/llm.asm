@@ -83,8 +83,8 @@ $(BIN)/multi-arch: FORCE | $(BIN)
 	$(MAKE) -C $(KERNELS)/multi-arch
 	cp -f $(KERNELS)/multi-arch/build/multi-arch $@
 
-# (after asm-llm-gpu: both build kernels/sm86/dense's objects)
-$(BIN)/asm-llm-ops: FORCE | $(BIN) $(filter $(BIN)/asm-llm-gpu,$(LINUX_BINS))
+# (after asm-llm-gpu and qwen35: it builds their kernels' objects too)
+$(BIN)/asm-llm-ops: FORCE | $(BIN) $(filter $(BIN)/asm-llm-gpu $(BIN)/qwen35,$(LINUX_BINS))
 	$(MAKE) -C $(RUNTIME)/ops
 	cp -f $(RUNTIME)/ops/build/asm-llm-ops $@
 

@@ -10,6 +10,8 @@ usage: synth_gguf.py MODEL OUT.gguf [--layers N]
   MODEL  qwen3-4b      Qwen3-4B Q4_K_M (llama-quantize's type mix)
          qwen3-0.6b    Qwen3-0.6B Q8_0
          qwen35-0.8b   Qwen3.5-0.8B Q8_0 (hybrid: 3 DeltaNet + 1 attention layer)
+         qwen35-4b     Qwen3.5-4B Q4_K_M (Unsloth's type mix); layer 1 has a norm
+                       between ffn_gate and ffn_up, so gate and up are apart
   --layers N  keep the first N layers (the default is the model's count)
 """
 import argparse
@@ -98,35 +100,39 @@ def qwen3(c, layers, mix):
 
 def qwen35(c, layers, mix):
     d, ff, hq, hkv, hd = c["dim"], c["ff"], c["heads"], c["kv_heads"], 256
-    inner, groups, rank, state = 2048, 16, 16, 128
+    inner, groups, rank, state = c.get("inner", 2048), 16, c.get("rank", 16), 128
     conv = inner + 2 * groups * state
-    t = [("output_norm.weight", (d,), F32), ("token_embd.weight", (d, c["vocab"]), Q8_0)]
+    mix = mix or (lambda role, i: Q8_0)
+    t = [("output_norm.weight", (d,), F32), ("token_embd.weight", (d, c["vocab"]), mix("embd", 0))]
     for i in range(layers):
         p = "blk.%d." % i
         if i % 4 != 3:
-            t += [(p + "attn_gate.weight", (d, inner), Q8_0),
+            t += [(p + "attn_gate.weight", (d, inner), mix("attn_gate", i)),
                   (p + "attn_norm.weight", (d,), F32),
-                  (p + "attn_qkv.weight", (d, conv), Q8_0)]
+                  (p + "attn_qkv.weight", (d, conv), mix("qkv", i))]
         else:
-            t += [(p + "attn_k.weight", (d, hkv * hd), Q8_0),
+            t += [(p + "attn_k.weight", (d, hkv * hd), mix("k", i)),
                   (p + "attn_k_norm.weight", (hd,), F32),
                   (p + "attn_norm.weight", (d,), F32),
-                  (p + "attn_output.weight", (hq * hd, d), Q8_0),
-                  (p + "attn_q.weight", (d, 2 * hq * hd), Q8_0),
+                  (p + "attn_output.weight", (hq * hd, d), mix("o", i)),
+                  (p + "attn_q.weight", (d, 2 * hq * hd), mix("q", i)),
                   (p + "attn_q_norm.weight", (hd,), F32),
-                  (p + "attn_v.weight", (d, hkv * hd), Q8_0)]
-        t += [(p + "ffn_down.weight", (ff, d), Q8_0),
-              (p + "ffn_gate.weight", (d, ff), Q8_0),
-              (p + "ffn_up.weight", (d, ff), Q8_0),
-              (p + "post_attention_norm.weight", (d,), F32)]
+                  (p + "attn_v.weight", (d, hkv * hd), mix("v", i))]
+        ffn = [(p + "ffn_down.weight", (ff, d), mix("down", i)),
+               (p + "ffn_gate.weight", (d, ff), mix("gate", i)),
+               (p + "ffn_up.weight", (d, ff), mix("up", i)),
+               (p + "post_attention_norm.weight", (d,), F32)]
+        if i in c.get("apart", ()):
+            ffn[2], ffn[3] = ffn[3], ffn[2]     # a tensor between ffn_gate and ffn_up
+        t += ffn
         if i % 4 != 3:
             t += [(p + "ssm_a", (rank,), F32),
-                  (p + "ssm_alpha.weight", (d, rank), Q8_0),
-                  (p + "ssm_beta.weight", (d, rank), Q8_0),
+                  (p + "ssm_alpha.weight", (d, rank), mix("alpha", i)),
+                  (p + "ssm_beta.weight", (d, rank), mix("beta", i)),
                   (p + "ssm_conv1d.weight", (4, conv), F32),
                   (p + "ssm_dt.bias", (rank,), F32),
                   (p + "ssm_norm.weight", (state,), F32),
-                  (p + "ssm_out.weight", (inner, d), Q8_0)]
+                  (p + "ssm_out.weight", (inner, d), mix("ssm_out", i))]
     a = "qwen35."
     meta = {"general.architecture": "qwen35", "general.name": c["name"] + " (synthetic)",
             a + "block_count": layers, a + "context_length": 262144,
@@ -153,6 +159,25 @@ def q4_k_m(n):
     return mix
 
 
+def qwen35_q4_k_m(n):
+    # Unsloth's Qwen3.5-4B-Q4_K_M: the types of its 32 layers
+    q6_down = {0, 1, 2, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30, 31}
+    q6_v = {3, 7, 11, 15, 27}
+    def mix(role, i):
+        if role == "embd":
+            return Q6_K
+        if role in ("qkv", "ssm_out"):
+            return Q5_K
+        if role in ("alpha", "beta"):
+            return Q8_0
+        if role == "down":
+            return Q6_K if i in q6_down else Q4_K
+        if role == "v":
+            return Q6_K if i in q6_v else Q4_K
+        return Q4_K
+    return mix
+
+
 MODELS = {
     "qwen3-4b": (qwen3, dict(name="Qwen3-4B", dim=2560, ff=9728, heads=32, kv_heads=8,
                              vocab=151936, layers=36), q4_k_m),
@@ -160,6 +185,9 @@ MODELS = {
                                vocab=151936, layers=28), lambda n: lambda role, i: Q8_0),
     "qwen35-0.8b": (qwen35, dict(name="Qwen3.5-0.8B", dim=1024, ff=3584, heads=8, kv_heads=2,
                                  vocab=248320, layers=24), None),
+    "qwen35-4b": (qwen35, dict(name="Qwen3.5-4B", dim=2560, ff=9216, heads=16, kv_heads=4,
+                               vocab=248320, layers=32, inner=4096, rank=32, apart=(1,)),
+                  qwen35_q4_k_m),
 }
 
 

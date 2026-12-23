@@ -2,7 +2,8 @@
 # macros of opg.inc), the runtime (prog.asm, graph.asm, tok.asm), the NVIDIA
 # encoder (encoders/qmd3.asm) and the sm86 kernel pack
 # (../../kernels/sm86/ops_pack.asm), linked with the dense engine's kernel
-# image, GGUF reader, tokenizer and nvrm.o into asm-llm-ops.
+# image, GGUF reader, tokenizer and nvrm.o, and the qwen35 engine's kernel
+# image (its symbols prefixed q35_), into asm-llm-ops.
 # Built ONLY with nasm + ld; the tests need python3.
 
 NASM      := nasm
@@ -10,17 +11,19 @@ LD        := ld
 SHARED    := ../../../shared
 SM86      := ../../kernels/sm86
 DENSE     := $(SM86)/dense
+Q35       := $(SM86)/qwen35-moe
 BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I./ -Ifamilies/ -I$(DENSE)/ -I$(SHARED)/
+NASMFLAGS := -Werror -f elf64 -I./ -Ifamilies/ -I$(SM86)/ -I$(DENSE)/ -I$(Q35)/ -I$(SHARED)/
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 # the dense engine's objects (its Makefile's default build: -DQ4K_VEC
 # -DQ4K_COMPACT, the decode GEMVs and Q4_K rows the pack reads)
 DENSE_OBJS := $(addprefix $(DENSE)/build/,kernels_sm86.o gguf_loader.o tokenizer_gguf.o \
 	nvrm.o syscalls.o tokenizer.o pretok.o math.o)
-OPS_OBJS := $(addprefix $(BUILD)/,main.o prog.o graph.o tok.o programs.o qmd3.o ops_pack.o)
+OPS_OBJS := $(addprefix $(BUILD)/,main.o prog.o graph.o tok.o programs.o qmd3.o ops_pack.o \
+	q35_kernels.o)
 
-.PHONY: all clean dense-objs q4k-check test-programs test-probe test-trace FORCE
+.PHONY: all clean dense-objs q35-objs q4k-check test-programs test-probe test-trace FORCE
 
 all: $(BUILD)/asm-llm-ops
 
@@ -39,6 +42,18 @@ dense-objs: q4k-check FORCE
 
 $(DENSE_OBJS): dense-objs ;
 
+# the qwen35 engine's kernel image, assembled again from its kernels.asm
+# with every global symbol prefixed q35_ (its Makefile writes the .inc files
+# kernels.asm includes, with its own kernels.o)
+q35-objs: FORCE
+	$(MAKE) -C $(Q35) build/kernels.o
+
+$(Q35)/build/kernels.o: q35-objs ;
+
+$(BUILD)/q35_kernels.o: $(Q35)/build/kernels.o | $(BUILD)
+	$(NASM) -Werror -f elf64 --gprefix q35_ -I$(Q35)/ -I$(Q35)/build/ -I$(DENSE)/ -I$(SHARED)/ \
+		-o $@ $(Q35)/kernels.asm
+
 $(BUILD)/main.o: main.asm $(DENSE)/prompt_file.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
@@ -48,7 +63,7 @@ $(BUILD)/prog.o: prog.asm ops.inc | $(BUILD)
 $(BUILD)/graph.o: graph.asm ops.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/tok.o: tok.asm $(SHARED)/constants.inc $(DENSE)/gguf_consts.inc | $(BUILD)
+$(BUILD)/tok.o: tok.asm $(SHARED)/constants.inc $(DENSE)/gguf_consts.inc $(Q35)/host_tokenizer.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/programs.o: families/programs.asm $(wildcard families/*.asm) opg.inc | $(BUILD)
@@ -57,7 +72,7 @@ $(BUILD)/programs.o: families/programs.asm $(wildcard families/*.asm) opg.inc | 
 $(BUILD)/qmd3.o: encoders/qmd3.asm ops.inc $(DENSE)/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/ops_pack.o: $(SM86)/ops_pack.asm ops.inc | $(BUILD)
+$(BUILD)/ops_pack.o: $(SM86)/ops_pack.asm $(SM86)/ops_qwen35.inc $(SM86)/ops_qwen35_rows.inc ops.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/asm-llm-ops: $(OPS_OBJS) $(DENSE_OBJS) | q4k-check

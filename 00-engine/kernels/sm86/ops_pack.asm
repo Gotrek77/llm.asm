@@ -14,6 +14,11 @@
 ; asm-llm-gpu --kv-fp16): a Qwen3 file records the launches that engine
 ; makes, with the same arguments.
 ;
+; The Qwen3.5 family's rows (ops_qwen35_rows.inc, their writers
+; ops_qwen35.inc) run the qwen35 engine's kernels (kernels/sm86/qwen35-moe,
+; its kernels.asm assembled with the symbols prefixed q35_: both images
+; have kernels of one name) with that engine's launches.
+;
 ; Device layouts (the dense engine's, gguf_loader.asm pack_q4k_row with
 ; Q4K_COMPACT, pack_q6k_row):
 ;   Q4_K row: 128 nb nibble bytes | 32 nb group bytes (per 64 weights: f16 d,
@@ -44,13 +49,13 @@ extern k_causal_gqa_batch_f16_outf16, k_causal_gqa_hmma_batch_f16_outf16
 extern k_gemm_kq4_imma_64x128, k_gemm_kq6_imma_64x128, k_q8_sums_batch
 extern k_swiglu_quant_q8_batch, pack_prefill_gemm_tab, pack_prefill_gemm_n
 extern k_swiglu_batch_outf16, k_copy_last_x
-extern sass_kernels_start, sass_kernels_end
+extern sass_kernels_start, sass_kernels_end, q35_sass_begin, q35_sass_end
 extern ops_qmd, ops_qmd_x, enc_kernel_va, enc_slot, ops_ctx
 
 global pack_table, pack_table_end, pack_layouts, pack_layouts_end
 global pack_images, pack_images_end, pack_name, pack_bpad
 global pack_hold_ops, pack_regime, pack_state, pack_out_tok, pack_forms, pack_derive
-global pack_tail_batch
+global pack_tail_batch, pack_aside
 
 %define QMD_DW11_SYSMEMBAR 0x44010000
 
@@ -77,6 +82,8 @@ global pack_tail_batch
 section .data
 align 8
 pack_table:
+; ---- Qwen3.5 (the qwen35 engine's kernels) ----
+%include "ops_qwen35_rows.inc"
 ; ---- dense (the Qwen3 engine's kernels): decode, B = 1 ----
 ROW OP_EMBED,  WT_Q4_K, LP, ONE, FAM_QWEN3, 0, FMT_F32, PC_ANY, 0, 0, k_embed_q4_k, 32, 0x400, 256, 1, a_embed, 0, 0, 0
 ; the Q6_K embeddings use R30: 40 registers (Qwen3-4B's token_embd is Q6_K)
@@ -130,9 +137,11 @@ pack_layouts:
     dq cv_copy
 pack_layouts_end:
 
-; the code images the encoder uploads (start, end): the dense kernels
+; the code images the encoder uploads (start, end): the dense kernels, the
+; qwen35 engine's
 pack_images:
     dq sass_kernels_start, sass_kernels_end
+    dq q35_sass_begin, q35_sass_end
 pack_images_end:
 
 pack_name:      db "sm86", 0
@@ -1208,18 +1217,24 @@ q_kq:
     ret
 
 ; ---------------------------------------------------------------------------
-; Host-side contracts of the pack's kernels
+; Host-side contracts of the pack's kernels (the Qwen3.5 family's:
+; ops_qwen35.inc q35_*)
 ; ---------------------------------------------------------------------------
 ; pack_regime(edi = position) -> eax: decode choices that change with the
-; position (none here)
+; position (the dense family: none)
 pack_regime:
+    cmp dword [rel ops_ctx+OC_FAM],FAM_QWEN35
+    je q35_regime
     xor eax,eax
     ret
 
 ; pack_state(rdi = state block, esi = token, edx = start, ecx = B, r8d =
-; family): the block in the layout the dense kernels read: +0 token, +4
-; position, +8 out token, +16 B, +20 start, +24 padded B
+; family): the block in the layout the family's kernels read; the dense
+; kernels': +0 token, +4 position, +8 out token, +16 B, +20 start, +24
+; padded B
 pack_state:
+    cmp r8d,FAM_QWEN35
+    je q35_state
     mov [rdi],esi
     mov [rdi+4],edx
     mov [rdi+16],ecx
@@ -1234,22 +1249,45 @@ pack_state:
 ; pack_out_tok(edi = family) -> eax: where the argmax writes the token
 pack_out_tok:
     mov eax,8
-    ret
+    cmp edi,FAM_QWEN35
+    jne .r
+    mov eax,12
+.r: ret
 
-; pack_tail_batch(edi = family) -> eax 1: a one-token chunk after others
-; runs the chunk graph at B = 1, as the dense engine's gpu_prefill_batch does
+; pack_tail_batch(edi = family) -> eax: a one-token chunk after others runs
+; 1: the chunk graph at B = 1, as the dense engine's gpu_prefill_batch does
+; (a one-token prompt: a decode step); 2: the decode graph's forward, then
+; the head as a graph of its own, as qwen35 runs any one-token chunk
 pack_tail_batch:
     mov eax,1
-    ret
+    cmp edi,FAM_QWEN35
+    jne .r
+    mov eax,2
+.r: ret
 
 ; pack_forms(edi = family) -> eax: the scratch forms its rows read; the
 ; one-row Q8_1 form in the prompt rows' storage, as the dense engine keeps it
 pack_forms:
+    cmp edi,FAM_QWEN35
+    je q35_forms
     mov eax,FMT_Q8_1 | FMT_F16P | FMT_Q8 | PF_SHARE_Q81
     ret
 
 ; pack_derive(rdi = tensor record, esi = family) -> eax = a layout the pack
-; makes on the GPU for it (0: none), rdx = its bytes. None here.
+; makes on the GPU for it (0: none), rdx = its bytes (the dense family: none)
 pack_derive:
+    cmp esi,FAM_QWEN35
+    je q35_derive
     xor eax,eax
     ret
+
+; pack_aside(edi = 1 | 0): the runtime records a graph its family's
+; reference engine does not (1) until it is done (0); a pack whose launches
+; carry state from one to the next keeps it out of it (the dense family:
+; nothing)
+pack_aside:
+    cmp dword [rel ops_ctx+OC_FAM],FAM_QWEN35
+    je q35_aside
+    ret
+
+%include "ops_qwen35.inc"

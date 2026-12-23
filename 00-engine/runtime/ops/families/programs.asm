@@ -12,9 +12,13 @@ section .data
 align 8
 prog_table:
     dq prog_qwen3
+    dq prog_qwen35
 prog_table_end:
 
 section .rodata
 align 8
 prog_qwen3:
 %include "qwen3.asm"
+align 8
+prog_qwen35:
+%include "qwen35.asm"

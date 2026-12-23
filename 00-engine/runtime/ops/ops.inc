@@ -44,6 +44,8 @@
 ; weight layouts in device memory (OPA_WLAY, PE_LAYOUT, TR_LAY)
 %define LAY_PACK        0               ; the pack's own converted layout (PL_*)
 %define LAY_GGUF        1               ; the file's bytes, uploaded in place
+%define LAY_Q8PLANAR    2               ; Q8_0 rows as K int8, then K/32 fp16 scales,
+                                        ; made on the GPU from the file's (pack_derive)
 %define LAY_ANY         0xffffffff
 
 ; ---------------------------------------------------------------------------
@@ -56,6 +58,9 @@
 %define FMT_Q8          8       ; int8 + f32 scale per 32 (B rows)
 %define FMT_Q8S         16      ; FMT_Q8 plus per-32 sums (q8_1-style, B rows)
 %define PF_SHARE_Q81    0x80000000      ; pack_forms: FMT_Q8_1 kept in FMT_Q8's storage
+%define PF_ONE_ACTS     0x40000000      ; pack_forms: one buffer per activation (a
+                                        ; decode step and a head use the first rows
+                                        ; of the chunk's, as the qwen35 engine does)
 
 ; ---------------------------------------------------------------------------
 ; Ops: one id, one meaning, over the B token rows of the graph being
@@ -92,7 +97,8 @@
 %define OPA_IN2         36      ; u32 A1
 %define OPA_OUT         40      ; u32 A2
 %define OPA_LDY         44      ; u32 OUT row stride in elements (0: M)
-%define OPA_AUX         48      ; u64 x 16, op-specific
+%define OPA_AUX         48      ; u64 x 16, op-specific (14 at most; the last
+                                ;   two are OPA_W0F, OPA_W1F)
 %define OPA_IN_VA       176     ; runtime: A0's VA (filled by ops_record)
 %define OPA_IN2_VA      184     ; A1's
 %define OPA_OUT_VA      192     ; A2's
@@ -108,6 +114,9 @@
 %define OPA_ROWS        300     ; u32 runtime: B of the graph being recorded
 %define OPA_SIZE        304
 %define OPA_NACT        8       ; activation slots: IN, IN2, OUT, A3..A7
+%define OPA_W0F         (OPA_AUX + 112) ; u64 W0 as uploaded, when W0 is a copy in a
+                                        ;   derived layout (pack_derive); else W0
+%define OPA_W1F         (OPA_AUX + 120) ; u64 W1 likewise
 
 %define NO_ACT          0xffffffff
 
@@ -152,6 +161,8 @@
 %define DTA_NV          (OPA_AUX + 12)
 %define DTA_DK          (OPA_AUX + 16)
 %define DTA_DV          (OPA_AUX + 20)
+; OP_QUANT on an activation (the runtime's): the call whose row reads the form
+%define QTA_READER      (OPA_AUX + 0)   ; u64 its OPA (host; not resolved), u64 its row
 ; OP_GATED_NORM: A0 in, A1 z, A2 out, W0 weights [head dim]
 %define GNA_EPS         (OPA_AUX + 8)
 %define GNA_HDIM        (OPA_AUX + 12)
@@ -178,7 +189,10 @@
                                 ;   after the args: grid / kernel for B; 0: none
 %define PE_PRED         64      ; u64 fn(rdi = OPA, rsi = ctx, rdx = the next call
                                 ;   for a fused row) -> eax 1 match; 0: none
-%define PE_FUSE         72      ; u32 0, or the op this row fuses with the next
+%define PE_FUSE         72      ; u32 0, or the op of the calls this row takes
+                                ;   after its own (bits 0-7) and their count
+                                ;   less one (bits 8-9: 1 to 4 calls); its
+                                ;   predicate sees them in a row, OPA_SIZE apart
 %define PE_LAYOUT       76      ; u32 LAY_* W0 must have (LAY_ANY)
 %define PE_BCLASS       80      ; u32 PB_*: the B the row serves
 %define PE_FAM          84      ; u32 0 any, else the family id (numerics profile)
@@ -227,7 +241,9 @@
 %define TR_LAY          52              ; u32 LAY_*
 %define TR_SRCSTR       56              ; u32 file row stride
 %define TR_NEXT         60              ; u32 hash chain (index + 1)
-%define TR_SIZE         64
+%define TR_VA0          64              ; u64 its VA as uploaded, when TR_VA is a
+                                        ;   derived copy (pack_derive); else 0
+%define TR_SIZE         72
 
 %define KQ_FX_BYTES     (256 * 128 * 64 * 4)    ; stream-K partial tiles (<= 256 CTAs)
 
@@ -257,7 +273,8 @@
 %define OC_FAM          124     ; u32 the program's family id
 %define OC_SMS          128     ; u32 the GPU's SMs (0: unknown)
 %define OC_CHUNK        132     ; u32 rows of the chunk (the head's B: its last row)
-%define OC_SIZE         136
+%define OC_ROPE_STEP    136     ; f32 the angle table's second frequency (1: one pair)
+%define OC_SIZE         144
 
 %define MAX_CHUNK       512     ; tokens per prefill chunk
 
@@ -267,5 +284,6 @@
 
 ; family ids (PE_FAM; the program header's)
 %define FAM_QWEN3       1
+%define FAM_QWEN35      2
 
 %endif

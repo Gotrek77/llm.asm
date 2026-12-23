@@ -43,7 +43,12 @@ import sys
 
 # Symbols that bracket a kernel image an engine uploads.
 IMAGES = {"sass_kernels_start": "sass_kernels_end",   # dense/kernels_sm86.asm
-          "sass_begin": "sass_end"}                   # qwen35-moe/kernels.asm
+          "sass_begin": "sass_end",                   # qwen35-moe/kernels.asm
+          "q35_sass_begin": "q35_sass_end"}           # its copy in asm-llm-ops
+PREFIX = "q35_"                                        # (that copy's symbols)
+# A float (1/dim) at an even dword, below a dword its kernel does not read: with
+# an address's high half left there, the pair can look like a pointer.
+FLOAT_AT = {"k_rmsnorm_256": 0x20, "k_norm_quant256": 0x20}
 
 
 def symbols(binary):
@@ -132,6 +137,8 @@ def load(binary, trace, all_submits):
         a = symd[image_of[i]] + pa - allocs[i][0]
         j = bisect.bisect_right(addrs, a) - 1
         name, off = syms[j][1], a - syms[j][0]
+        if name.startswith(PREFIX):
+            name = name[len(PREFIX):]
         return name if off == 0 else "%s+%x" % (name, off)
 
     flat = []
@@ -271,7 +278,7 @@ def main():
             bad.append("shape %s vs %s" % (sa, sb))
         i = 0
         while i < 64:
-            if i % 2 == 0:
+            if i % 2 == 0 and FLOAT_AT.get(ka) != i * 4:
                 vo = pa[i] | (pa[i + 1] << 32)
                 vn = pb[i] | (pb[i + 1] << 32)
                 # Equal values go through the mapping too: a buffer swapped

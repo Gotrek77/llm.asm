@@ -1,26 +1,35 @@
 ; ============================================================================
 ; runtime/ops/main.asm - asm-llm-ops: the op runtime on Linux (NVRM, the
-; dense engine's nvrm.o), with asm-llm-gpu's command line.
+; dense engine's nvrm.o), with the command line of the engine the file's
+; program stands in for. asm-llm-gpu's:
 ;
 ;   asm-llm-ops -m MODEL.gguf [-p TEXT | -f FILE] [-n N] [--gpu N]
 ;               [--max-seq N] [--raw] [--think] [--tokens] --kv-fp16
 ;               [--bench-pp N] [--bench-tg N]
 ;
+; and, for a Qwen3.5 file (general.architecture qwen35) that the op runtime
+; serves, qwen35's:
+;
+;   asm-llm-ops -m MODEL.gguf --gpu N [-p TEXT] [-n N] [--max-seq N] [--raw]
+;               [--no-think] [--tokens] [--kv-fp16] [--temp 0]
+;               [--prefill-imma] [--dump-logits | --bench]
+;
 ; The probe first (ops_probe, no GPU): a graph program serves the file when
 ; it names the file's architecture and has every tensor it reads, of a type
 ; the program and the sm86 pack serve. Then the op runtime runs the prompt
 ; and the decode steps through hal/llm_ops.inc's table, as asm-llm-gpu
-; --kv-fp16 does: the same prompt ids, the same launches, the same output
-; lines. Otherwise (no program serves the file, the file is not a GGUF the
-; probe reads, --kv-fp16 is not given (the op runtime's KV cache is FP16;
-; asm-llm-gpu's default is FP32), or an option above is not given as listed:
-; --chat, --serve-abi, sampling, -n 0, ...) the file's engine runs instead,
-; with the same arguments: asm-llm-gpu (qwen2, qwen3, llama, anything else),
-; qwen35 (qwen35, qwen35moe) or multi-arch (qwen3moe), by the file's
-; general.architecture (the probe reads it whatever the options, before or
-; after -m: the command line is read to its end). Each is
-; looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID / $LLM_OPS_MULTI, beside
-; this program, then in its build directory.
+; --kv-fp16 or qwen35 does: the same prompt ids, the same launches, the
+; same output. Otherwise (no program serves the file, the file is not a GGUF
+; the probe reads, an asm-llm-gpu run without --kv-fp16 (the op runtime's KV
+; cache is FP16; asm-llm-gpu's default is FP32; qwen35's is FP16, so a
+; Qwen3.5 run needs no --kv-fp16), or an option above is not given as
+; listed: --chat, --serve-abi, sampling, -n 0, ...) the file's engine runs
+; instead, with the same arguments: asm-llm-gpu (qwen2, qwen3, llama,
+; anything else), qwen35 (qwen35, qwen35moe) or multi-arch (qwen3moe), by
+; the file's general.architecture (the probe reads it whatever the options,
+; before or after -m: the command line is read to its end).
+; Each is looked for in $LLM_OPS_DENSE / $LLM_OPS_HYBRID / $LLM_OPS_MULTI,
+; beside this program, then in its build directory.
 ; ============================================================================
 bits 64
 default rel
@@ -47,6 +56,7 @@ default rel
 %define LO_PREFILL      24
 %define LO_HEAD         32
 %define LO_STEP         40
+%define LO_COMMIT       48
 %define LO_INFO         56
 %define LI_SIZE         128
 
@@ -61,7 +71,7 @@ extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_munmap, sys_c
 extern sys_clock_ns, sys_exit_group
 extern write_cstr, write_u64, write_f64_2dp, parse_u64, sys_write_all, str_eq
 extern ops_entry, ops_probe, ops_gguf_arch, ops_encode_prompt, ops_is_eos
-extern ops_bench_ids, ops_gpu_hung
+extern ops_bench_ids, ops_gpu_hung, ops_q35_prompt, ops_q35_end, logits_va, vocab
 
 global _start
 
@@ -205,6 +215,10 @@ _start:
     mov [rel argc],r12
     mov [rel argv],r13
     and rsp,-16
+    ; a Qwen3.5 file a program serves: qwen35's command line (q35_main)
+    call q35_probe
+    test eax,eax
+    jnz q35_main
     lea rax,[rel def_prompt]            ; asm-llm-gpu's defaults
     mov [rel cfg_prompt],rax
     mov qword [rel cfg_max_gen],64
@@ -336,71 +350,7 @@ _start:
     lea rbx,[rel s_why_file]
     jmp run_engine
 .serve:
-
-    ; the GPU and the op runtime
-    mov rdi,[rel cfg_gpu]
-    call gpu_init
-    test rax,rax
-    js no_gpu
-    call sys_clock_ns
-    mov r14,rax
-    lea rax,[rel gpu_alloc]
-    mov [rel env+QE_GPU_ALLOC],rax
-    lea rax,[rel gpu_dma_copy]
-    mov [rel env+QE_GPU_DMA],rax
-    lea rax,[rel gpu_submit_compute]
-    mov [rel env+QE_GPU_SUBMIT],rax
-    lea rax,[rel wait_timed]
-    mov [rel env+QE_GPU_WAIT],rax
-    lea rax,[rel gpu_fill_qmd_base]
-    mov [rel env+QE_GPU_QMD],rax
-    lea rax,[rel emit]
-    mov [rel env+QE_EMIT],rax
-    mov qword [rel env+QE_VRAM_FREE],0  ; (the context is the host's: QE_MAX_SEQ)
-    mov qword [rel env+QE_NET_POLL],0
-    lea rax,[rel ops]
-    mov [rel env+QE_LLM_OPS],rax
-    mov rax,[rel cfg_max_seq]
-    test rax,rax
-    jnz .seq
-    mov eax,2048
-.seq:
-    mov [rel env+QE_MAX_SEQ],rax
-    lea rdi,[rel env]
-    call ops_entry
-    test rax,rax
-    jnz load_fail
-    call sys_clock_ns
-    sub rax,r14
-    cvtsi2sd xmm0,rax
-    divsd xmm0,[rel d_1e6]
-    movsd [rel t_tmp],xmm0
-    PUTS s_load_ok
-    mov edi,2
-    movsd xmm0,[rel t_tmp]
-    call write_f64_2dp
-    PUTS s_ms_end
-
-    ; the context the runtime sized (llm_info), the prompt's ids
-    lea rdi,[rel info]
-    call [rel ops+LO_INFO]
-    mov rax,[rel info+24]               ; LLM_INFO_CTX_MAX
-    mov [rel ctx_max],rax
-    lea rdi,[rax*4+4096]
-    call sys_mmap_anon
-    test rax,rax
-    js load_fail
-    mov [rel ids],rax
-    mov rdi,[rel cfg_max_gen]           ; at most ctx_max + 1 are generated
-    mov rax,[rel ctx_max]
-    inc rax
-    cmp rdi,rax
-    cmova rdi,rax
-    lea rdi,[rdi*4+4096]
-    call sys_mmap_anon
-    test rax,rax
-    js load_fail
-    mov [rel gen],rax
+    call start_runtime
     mov r12,[rel cfg_bench_pp]
     test r12,r12
     jz .encode
@@ -595,6 +545,79 @@ rate:
     add rsp,8
     pop r12
     pop rbx
+    ret
+
+; start_runtime: the GPU, the op runtime on the mapped file (env), the
+; context it sized (ctx_max), the ids buffers (ids, gen); exits on failure
+start_runtime:
+    push r14
+    mov rdi,[rel cfg_gpu]
+    call gpu_init
+    test rax,rax
+    js no_gpu
+    call sys_clock_ns
+    mov r14,rax
+    lea rax,[rel gpu_alloc]
+    mov [rel env+QE_GPU_ALLOC],rax
+    lea rax,[rel gpu_dma_copy]
+    mov [rel env+QE_GPU_DMA],rax
+    lea rax,[rel gpu_submit_compute]
+    mov [rel env+QE_GPU_SUBMIT],rax
+    lea rax,[rel wait_timed]
+    mov [rel env+QE_GPU_WAIT],rax
+    lea rax,[rel gpu_fill_qmd_base]
+    mov [rel env+QE_GPU_QMD],rax
+    lea rax,[rel emit]
+    mov [rel env+QE_EMIT],rax
+    mov qword [rel env+QE_VRAM_FREE],0  ; (the context is the host's: QE_MAX_SEQ)
+    mov qword [rel env+QE_NET_POLL],0
+    lea rax,[rel ops]
+    mov [rel env+QE_LLM_OPS],rax
+    mov rax,[rel cfg_max_seq]
+    test rax,rax
+    jnz .seq
+    mov eax,2048
+.seq:
+    mov [rel env+QE_MAX_SEQ],rax
+    lea rdi,[rel env]
+    call ops_entry
+    test rax,rax
+    jnz load_fail
+    call sys_clock_ns
+    sub rax,r14
+    cvtsi2sd xmm0,rax
+    divsd xmm0,[rel d_1e6]
+    movsd [rel t_tmp],xmm0
+    PUTS s_load_ok
+    mov edi,2
+    movsd xmm0,[rel t_tmp]
+    call write_f64_2dp
+    PUTS s_ms_end
+
+    ; the context the runtime sized (llm_info), the prompt's ids
+    lea rdi,[rel info]
+    call [rel ops+LO_INFO]
+    mov rax,[rel info+24]               ; LLM_INFO_CTX_MAX
+    mov [rel ctx_max],rax
+    lea rdi,[rax*4+4096]
+    mov ecx,262144 * 4 + 4096           ; at least ops_q35_prompt's most ids
+    cmp rdi,rcx                         ; (262112 bytes' and 32), however
+    cmovb rdi,rcx                       ; small the context
+    call sys_mmap_anon
+    test rax,rax
+    js load_fail
+    mov [rel ids],rax
+    mov rdi,[rel cfg_max_gen]           ; at most ctx_max + 1 are generated
+    mov rax,[rel ctx_max]
+    inc rax
+    cmp rdi,rax
+    cmova rdi,rax
+    lea rdi,[rdi*4+4096]
+    call sys_mmap_anon
+    test rax,rax
+    js load_fail
+    mov [rel gen],rax
+    pop r14
     ret
 
 ; ---------------------------------------------------------------------------
@@ -798,6 +821,413 @@ emit:
     pop rdx
     pop rcx
     pop rax
+    ret
+
+; ---------------------------------------------------------------------------
+; qwen35's command line, for a Qwen3.5 file a program serves
+; ---------------------------------------------------------------------------
+; q35_probe() -> eax 1: the last -m / --model (as q35_main reads the
+; command line: other options' values skipped) names a GGUF a program serves
+; whose general.architecture is qwen35 (env holds it, mapped); keeps r12 - r15
+q35_probe:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,[rel argc]
+    mov r13,[rel argv]
+    xor r14d,r14d                       ; the last -m / --model's value
+    mov ebx,1
+.scan:
+    cmp rbx,r12
+    jae .last
+    lea r15,[rel q35_opts]
+.opt:
+    mov rsi,[r15]
+    test rsi,rsi
+    jz .next                            ; (not an option q35_main reads)
+    mov rdi,[r13+rbx*8]
+    call str_eq
+    test eax,eax
+    jnz .match
+    add r15,24
+    jmp .opt
+.match:
+    mov eax,[r15+8]
+    cmp eax,1                           ; a flag (0) or ignored (6): no value
+    je .value
+    cmp eax,2
+    je .value
+    cmp eax,5
+    jne .next
+.value:
+    inc rbx
+    cmp rbx,r12
+    jae .last
+    lea rax,[rel cfg_model]
+    cmp [r15+16],rax
+    jne .next
+    mov r14,[r13+rbx*8]
+.next:
+    inc rbx
+    jmp .scan
+.last:
+    test r14,r14
+    jz .no
+.found:
+    mov rdi,r14
+    call sys_openat_ro
+    test rax,rax
+    js .no
+    mov r12,rax
+    mov rdi,r12
+    lea rsi,[rel statbuf]
+    call sys_fstat
+    test rax,rax
+    js .no
+    mov r13,[rel statbuf+STAT_ST_SIZE]
+    mov rdi,r13
+    mov rsi,r12
+    call sys_mmap_file
+    test rax,rax
+    js .no
+    mov [rel env+QE_GGUF_BASE],rax
+    mov [rel env+QE_GGUF_SIZE],r13
+    lea rdi,[rel env]
+    call ops_probe
+    test rax,rax
+    jnz .no
+    call ops_gguf_arch
+    test rax,rax
+    jz .no
+    mov rdi,rax
+    lea rsi,[rel a_qwen35]
+    call str_eq
+    jmp .r
+.no:
+    xor eax,eax
+.r: pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+section .rodata
+; options (OPT): 0 flag, 1 number, 2 string, 5 --temp (0 only), 6 accepted
+; and ignored (qwen35's defaults: --kv-fp16, --prefill-imma)
+align 8
+q35_opts:
+    OPT o_m,        2, cfg_model
+    OPT o_model,    2, cfg_model
+    OPT o_p,        2, cfg_prompt
+    OPT o_n,        1, cfg_max_gen
+    OPT o_gpu,      1, cfg_gpu
+    OPT o_maxseq,   1, cfg_max_seq
+    OPT o_raw,      0, cfg_raw
+    OPT o_nothink,  0, cfg_nothink
+    OPT o_tokens,   0, cfg_tokens
+    OPT o_kv16,     6, cfg_kv16
+    OPT o_imma,     6, cfg_kv16
+    OPT o_dump,     0, cfg_dump
+    OPT o_bench,    0, cfg_bench
+    OPT o_temp,     5, cfg_kv16
+    dq 0
+o_nothink:      db "--no-think", 0
+o_imma:         db "--prefill-imma", 0
+o_dump:         db "--dump-logits", 0
+o_bench:        db "--bench", 0
+o_temp:         db "--temp", 0
+s_zero:         db "0", 0
+s_zero1:        db "0.0", 0
+q35_prompt:     db "Name the capital of France.", 0
+s_q35_full:     db "Context capacity reached", 10, 0
+s_q35_prompt:   db "asm-llm-ops: the prompt could not be tokenized", 10, 0
+s_pp128:        db "pp128 ", 0
+s_pp512:        db "pp512 ", 0
+s_tg64:         db "tg64 ", 0
+s_tg128:        db "tg128 ", 0
+s_ns:           db " ns, ", 0
+s_toks:         db " tok/s", 10, 0
+
+section .bss
+alignb 8
+cfg_nothink:    resq 1
+cfg_dump:       resq 1
+cfg_bench:      resq 1
+
+section .text
+
+; q35_main: qwen35's run_turn (greedy), --dump-logits or --bench on the op
+; runtime; any other option, or none of --gpu, runs qwen35 itself
+q35_main:
+    lea rax,[rel q35_prompt]            ; qwen35's defaults
+    mov [rel cfg_prompt],rax
+    mov qword [rel cfg_max_gen],32
+    mov qword [rel cfg_max_seq],4096
+    mov qword [rel cfg_gpu],-1
+    mov ebx,1
+.arg:
+    cmp rbx,r12
+    jae .args_done
+    mov r14,[r13+rbx*8]
+    lea r15,[rel q35_opts]
+.opt:
+    mov rsi,[r15]
+    test rsi,rsi
+    jz .other
+    mov rdi,r14
+    call str_eq
+    test eax,eax
+    jnz .match
+    add r15,24
+    jmp .opt
+.match:
+    mov rbp,[r15+16]
+    mov eax,[r15+8]
+    cmp eax,6
+    je .next
+    test eax,eax
+    jnz .value
+    mov qword [rbp],1
+    jmp .next
+.value:
+    inc rbx
+    cmp rbx,r12
+    jae .other
+    mov rdi,[r13+rbx*8]
+    cmp eax,2
+    je .string
+    cmp eax,5
+    je .temp
+    call parse_u64
+    mov [rbp],rax
+    jmp .next
+.string:
+    mov [rbp],rdi
+    jmp .next
+.temp:
+    lea rsi,[rel s_zero]
+    call str_eq
+    test eax,eax
+    jnz .next
+    mov rdi,[r13+rbx*8]
+    lea rsi,[rel s_zero1]
+    call str_eq
+    test eax,eax
+    jz .other
+.next:
+    inc rbx
+    jmp .arg
+.other:
+    lea rbx,[rel s_why_opt]
+    jmp run_engine
+.args_done:
+    lea rbx,[rel s_why_opt]
+    cmp qword [rel cfg_gpu],63
+    ja run_engine                       ; (no --gpu: qwen35 says how to run it)
+    mov rax,[rel cfg_dump]
+    and rax,[rel cfg_bench]
+    jnz run_engine
+    cmp qword [rel cfg_max_gen],0
+    je run_engine
+    cmp qword [rel cfg_max_seq],0
+    je run_engine
+    call start_runtime
+    cmp qword [rel cfg_bench],0
+    jne q35_bench
+    ; the turn's ids, as qwen35's build_turn
+    mov rdi,[rel cfg_prompt]
+    mov rsi,[rel ids]
+    mov edx,[rel cfg_raw]
+    mov ecx,[rel cfg_nothink]
+    call ops_q35_prompt
+    test rax,rax
+    js q35_bad_prompt
+    mov r12,rax
+    cmp qword [rel cfg_dump],0
+    jne q35_dump
+    cmp r12,[rel ctx_max]
+    ja .full
+    test r12,r12
+    jz .end
+    mov rdi,[rel ids]
+    mov rsi,r12
+    call [rel ops+LO_PREFILL]
+    mov rbx,[rel cfg_max_gen]           ; tokens left
+    mov r13,r12                         ; position
+    cmp r13,[rel ctx_max]
+    jae .full
+    call [rel ops+LO_HEAD]
+.got:
+    mov r15d,eax
+    call ops_q35_end
+    cmp r15d,eax
+    je .end
+    cmp qword [rel cfg_tokens],0
+    jne .id
+    mov edi,r15d
+    call [rel ops+LO_PIECE]
+    test rdx,rdx
+    jz .commit
+    mov rsi,rax
+    mov edi,1
+    call sys_write_all
+    jmp .commit
+.id:
+    mov edi,1
+    mov esi,r15d
+    call write_u64
+    mov edi,1
+    lea rsi,[rel s_nl]
+    call write_cstr
+.commit:
+    dec rbx
+    jz .last
+    lea rax,[r13+1]
+    cmp rax,[rel ctx_max]
+    jae .cfull
+    mov edi,r15d
+    call [rel ops+LO_STEP]
+    inc r13
+    jmp .got
+.last:
+    mov edi,r15d                        ; into the context, no head
+    call [rel ops+LO_COMMIT]
+    jmp .end
+.cfull:
+    mov edi,r15d
+    call [rel ops+LO_COMMIT]
+.full:
+    mov edi,1
+    lea rsi,[rel s_q35_full]
+    call write_cstr
+.end:
+    mov edi,1
+    lea rsi,[rel s_nl]
+    call write_cstr
+q35_exit:
+    mov edi,1                           ; a GPU timeout (the runtime ended
+    cmp dword [rel ops_gpu_hung],0      ; the turn): exit 1
+    jne exit_rc
+    jmp exit_ok
+
+q35_bad_prompt:
+    PUTS s_q35_prompt
+    mov edi,1
+    call sys_exit_group
+
+; --dump-logits: the prompt's last row's logits, little-endian f32, to stdout
+q35_dump:
+    test r12,r12
+    jz q35_bad_prompt
+    cmp r12,[rel ctx_max]
+    ja context_full                     ; (stderr, exit 1: no logits)
+    mov rdi,[rel ids]
+    mov rsi,r12
+    call [rel ops+LO_PREFILL]
+    cmp dword [rel ops_gpu_hung],0      ; a GPU timeout: no logits, exit 1
+    jne q35_exit
+    mov rbx,[rel vocab]
+    shl rbx,2
+    lea rdi,[rbx+4095]
+    and rdi,-4096
+    mov esi,1 | 2 | 8                   ; system memory the host reads
+    call gpu_alloc
+    test rax,rax
+    jz load_fail
+    mov r12,rax
+    mov rdi,r12
+    mov rsi,[rel logits_va]
+    mov rdx,rbx
+    call gpu_dma_copy
+    mov edi,1
+    mov rsi,r12
+    mov rdx,rbx
+    call sys_write_all
+    jmp q35_exit
+
+; --bench: qwen35's benchmark: 512 ids drawn over the vocabulary, a warm-up
+; token, then pp128 and pp512 (prompt and head), tg64 and tg128 (decode
+; steps from an empty context), each from a cleared state
+q35_bench:
+    mov rdi,[rel ids]
+    mov r8d,1
+    mov ecx,512
+.draw:
+    imul r8d,r8d,1664525
+    add r8d,1013904223
+    mov eax,r8d
+    mul dword [rel vocab]
+    mov [rdi],edx
+    add rdi,4
+    dec ecx
+    jnz .draw
+    mov rdi,[rel ids]
+    mov esi,1
+    call [rel ops+LO_PREFILL]
+    cmp dword [rel ops_gpu_hung],0      ; a GPU timeout: no benchmark, exit 1
+    jne q35_exit
+    mov r12d,128
+    lea r13,[rel s_pp128]
+    call .pp
+    mov r12d,512
+    lea r13,[rel s_pp512]
+    call .pp
+    mov r12d,64
+    lea r13,[rel s_tg64]
+    call .tg
+    mov r12d,128
+    lea r13,[rel s_tg128]
+    call .tg
+    jmp q35_exit
+.pp:
+    call [rel ops+LO_RESET]
+    call sys_clock_ns
+    mov r14,rax
+    mov rdi,[rel ids]
+    mov rsi,r12
+    call [rel ops+LO_PREFILL]
+    cmp dword [rel ops_gpu_hung],0
+    jne q35_exit
+    jmp .elapsed
+.tg:
+    call [rel ops+LO_RESET]
+    call sys_clock_ns
+    mov r14,rax
+    xor ebx,ebx
+.step:
+    mov rax,[rel ids]
+    mov edi,[rax+rbx*4]
+    call [rel ops+LO_STEP]
+    cmp dword [rel ops_gpu_hung],0      ; (a benchmark does not stop at the
+    jne q35_exit                        ; turn's end a timeout reports)
+    inc ebx
+    cmp ebx,r12d
+    jb .step
+.elapsed:
+    call sys_clock_ns
+    sub rax,r14
+    mov r15,rax
+    mov edi,1
+    mov rsi,r13
+    call write_cstr
+    mov edi,1
+    mov rsi,r15
+    call write_u64
+    mov edi,1
+    lea rsi,[rel s_ns]
+    call write_cstr
+    cvtsi2sd xmm0,r12
+    mulsd xmm0,[rel d_1e9]
+    cvtsi2sd xmm1,r15
+    divsd xmm0,xmm1
+    mov edi,1
+    call write_f64_2dp
+    mov edi,1
+    lea rsi,[rel s_toks]
+    call write_cstr
     ret
 
 %include "prompt_file.inc"

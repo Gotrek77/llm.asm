@@ -169,7 +169,7 @@ jobs:
         run: make -C 00-engine/runtime/ops test-programs
       - name: Probe malformed GGUFs with the op runtime (no GPU)
         run: make -C 00-engine/runtime/ops test-probe
-      - name: Compare the op runtime's launch stream with asm-llm-gpu --kv-fp16 (no GPU)
+      - name: Compare the op runtime's launch stream with asm-llm-gpu --kv-fp16 and qwen35 (no GPU)
         run: make -C 00-engine/runtime/ops test-trace
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py

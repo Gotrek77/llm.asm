@@ -11,7 +11,7 @@ of them edits the others.
 |---|---|---|
 | graph programs | `families/<family>.asm`: NASM source that the macros of `opg.inc` assemble into program bytes | GGUF metadata keys, tensor names and types, the forward pass as op calls; never kernels or GPUs |
 | op runtime | `prog.asm` (runs a program), `graph.asm` (records graphs), `tok.asm` (tokenizers), `ops.inc` (the interface) | ops, activation formats, weight layouts; picks rows from the pack; never a kernel's arguments |
-| kernel pack | `../../kernels/sm86/ops_pack.asm` | one table per ISA: op x weight type x layout x B class x family (x condition, predicate) -> kernel and its argument writer; each weight type's device layout |
+| kernel pack | `../../kernels/sm86/ops_pack.asm` (Qwen3.5's rows: `ops_qwen35_rows.inc`, `ops_qwen35.inc`) | one table per ISA: op x weight type x layout x B class x family (x condition, predicate) -> kernel and its argument writer; each weight type's device layout |
 | encoder | `encoders/qmd3.asm` (NVIDIA, QMD v3) | launch descriptors, chains, submit, wait |
 | host | `main.asm` (`asm-llm-ops`) | the command line; calls the runtime through `hal/llm_ops.inc`'s table and gives it the GPU through `bm_env` |
 
@@ -19,8 +19,9 @@ The runtime sits between the two contracts the engines already have:
 `baremetal/hal/llm_ops.inc` above it (reset, encode, piece, prefill, head,
 step, commit, info) and the GPU calls of `bm_env` below it (allocate, copy,
 submit, wait, fill a launch descriptor; `nvrm.o` on Linux). On sm86 it runs
-the dense engine's kernels (`kernels/sm86/dense`, `kernels_sm86.o`) with the
-launches that engine makes.
+the dense engine's kernels (`kernels/sm86/dense`, `kernels_sm86.o`) and the
+qwen35 engine's (`kernels/sm86/qwen35-moe`, assembled again with `--gprefix
+q35_`: `q35_kernels.o`) with the launches those engines make.
 
 ## asm-llm-ops
 
@@ -55,9 +56,21 @@ test-probe` checks the probe on malformed GGUFs and the engine it picks.
 `asm-llm-ops` is built with the dense engine's default kernels: with
 `Q4K_VEC=0` (another Q4_K row layout) `make linux` leaves it out.
 
-Today the one program is `qwen3` and the one pack row set is the dense
-family's on sm86, with Q4_K and Q6_K projections (Qwen3 Q4_K_M files). A
-Qwen3 file with Q8_0 projections, Qwen3.5 and MoE files go to their engines.
+A Qwen3.5 file (`qwen35`) takes `qwen35`'s command line instead: `-m`,
+`-p`, `-n`, `--gpu`, `--max-seq`, `--raw`, `--no-think`, `--tokens`,
+`--kv-fp16`, `--prefill-imma`, `--dump-logits`, `--bench`, `--temp 0`. A
+file the `qwen35` program serves runs as `qwen35` would (its defaults, the
+same launches, the same output); `--kv-fp16` is accepted and not required,
+since `qwen35`'s KV cache is FP16 too. Anything else (another option, no
+`--gpu`, a file the program does not serve or the probe cannot read) goes
+by the rules above: the file's engine runs it (`qwen35`, when the probe
+read the file's architecture). A GPU timeout exits 1 here too.
+
+Today there are two programs on sm86: `qwen3` with the dense family's rows,
+Q4_K and Q6_K projections (Qwen3 Q4_K_M files), and `qwen35` with the qwen35
+engine's rows, Q8_0, Q4_K, Q5_K and Q6_K projections (Qwen3.5 dense Q8_0 and
+Q4_K_M files). A Qwen3 file with Q8_0 projections, a Qwen3.5 file with other
+types, and MoE files go to their engines.
 `llm-asm` is unchanged; `LLM_ASM_DENSE=bin/asm-llm-ops` routes its dense runs
 here.
 
@@ -78,11 +91,16 @@ activations; W0 (`w`), W1, W2 weights; op parameters in AUX (`ops.inc`).
 | 7 | `argmax` | the state block's out token = argmax of IN[0..M) |
 | 8 | `last_row` | OUT = IN[B-1] (in a head: the forward's rows) |
 | 9 | `quant` | runtime only: an activation's f32 rows into the form a consumer reads |
-| 10-13 | `conv_l2`, `delta`, `gated_norm`, `ffn_glu` | Qwen3.5's DeltaNet layers (no rows yet) |
+| 10 | `conv_l2` | Qwen3.5's DeltaNet: the causal conv (kernel 4, state in `state`) + SiLU over IN, q and k heads L2-normed, into OUT (q), IN2 (k), A3 (v) |
+| 11 | `delta` | the gated delta rule over q, k, v with the gates from A4 (alpha) and A5 (beta), state in `state` |
+| 12 | `gated_norm` | OUT = rmsnorm per head (hdim) of IN * weight * silu(IN2) |
+| 13 | `ffn_glu` | OUT = silu(IN W0^T) * (IN W1^T): an FFN's gate and up, A3 their scratch |
 
-A pack may serve two consecutive calls with one kernel (`PE_FUSE`: the dense
-decode's `rope_kv` + `attention`). Adjacent stacked matrices of one type
-merge into one call (q\|k; a prompt chunk's gate\|up).
+A pack may serve a call and up to four that follow it with one kernel
+(`PE_FUSE`: the op that follows and how many: the dense decode's `rope_kv`
++ `attention`; qwen35's decode qkv \| z \| alpha \| beta in one Q8_0
+GEMV). Adjacent stacked matrices of one type merge into one call (q\|k; a
+prompt chunk's gate\|up).
 
 ## Graph programs
 
@@ -111,13 +129,20 @@ layouts, layer-major), size the context (the host's, or from free VRAM),
 upload; allocate activations (a chunk buffer of 512 rows and a one-row
 buffer each), per-layer state, RoPE tables and the scratch forms the pack's
 rows read; record the decode graph (forward(1) + head) once; fill `llm_ops`.
+A pack may ask for one buffer per activation instead (`PF_ONE_ACTS`, from
+`pack_forms`: qwen35 runs a chunk and a decode step on the same buffers),
+and for the weights' derived copies (`pack_derive`: qwen35's planar Q8_0
+rows) to be made by one graph at load.
 
 `prefill(ids, n)`: chunks of at most 512 rows, each recorded at each run
 (its kernels and grids depend on B and the start position): forward(B) on
 the chunk buffers, and for the last chunk the head on the one-row buffers.
 The encoder sends a chunk's first 24 launches to the GPU while the host
 records the rest. `step(token)` runs the recorded decode graph; the host
-writes only the state block (token, position, B).
+writes only the state block (token, position, B). A one-token last chunk
+runs as a decode step, or (`pack_tail_batch` 2: qwen35) as the forward
+alone, recorded with the decode graph, and then the head as a graph of its
+own.
 
 Recording a call: its fields are evaluated (weights resolve to device VA,
 type, stride, layout, M and K; activations to handles) and `ops_record`
@@ -142,7 +167,15 @@ sm86's rows are the dense engine's choices (`gpu_model.asm`): the decode
 GEMVs on the Q4_K header plane and Q6_K rows, the fused decode attention,
 the prompt chunk's int8 IMMA GEMMs on the repacked rows with block sums and
 stream-K, the FP16 HMMA GEMMs for shapes the IMMA tiles do not take, the
-batched norms, RoPE, attention and SwiGLU. A new ISA (sm70, an RDNA pack) is
+batched norms, RoPE, attention and SwiGLU. The `qwen35` family's rows are
+the qwen35 engine's (`host_graph.asm`): the Q8_0 multi-projection decode
+GEMVs (planar or dp4a), the K-quant GEMVs and pack GEMMs, the Q8_0 IMMA and
+HMMA GEMMs, the fused SwiGLU GEMVs, the DeltaNet conv, delta rule and gated
+norm, gated attention with its striped decode past 512 positions. That
+engine keeps one argument buffer for all its launches, so a launch's
+constant bank carries what the launches before it left there; its writers
+keep the same buffer (`ops_qwen35.inc`), and the launches match qwen35's to
+the last dword. A new ISA (sm70, an RDNA pack) is
 a new pack file with its own table and layouts; a new vendor also a new
 encoder.
 
@@ -151,8 +184,9 @@ encoder.
 `make -C 00-engine/runtime/ops test-trace` (CI, engine job) links
 `asm-llm-ops` against `tools/trace`'s tracing NVRM and compares its launch
 stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B Q4_K_M
-file: kernel, grid, block, registers, shared memory, carveout, prefetch and
-every constant-bank dword, pointers mapped one to one; and checks that the runs it does not take give their
-engine's own trace: a Qwen3-0.6B Q8_0 file (asm-llm-gpu), Qwen3-4B without
-`--kv-fp16` (asm-llm-gpu, FP32 KV), a Qwen3.5 file without `--kv-fp16` and
-with `--temp` (qwen35).
+file, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
+too): kernel, grid, block, registers, shared memory, carveout, prefetch and
+every constant-bank dword, pointers mapped one to one; and checks that the
+runs it does not take give their engine's own trace: a Qwen3-0.6B Q8_0 file
+(asm-llm-gpu), Qwen3-4B without `--kv-fp16` (asm-llm-gpu, FP32 KV), the
+Qwen3.5 file with `--kv-fp32` (qwen35).

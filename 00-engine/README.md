@@ -133,12 +133,12 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 │       ├── dense/              # Dense Qwen3 (0.6B–32B) engine (`bin/asm-llm-gpu`, ~313 KB)
 │       ├── qwen35-moe/         # Qwen3.5 MoE + Gated DeltaNet engine (`bin/qwen35`, ~411 KB)
 │       ├── multi-arch/         # Llama 3 / Qwen2.5 / Qwen3 / Qwen3-30B-A3B (`bin/multi-arch`, ~309 KB)
-│       ├── ops_pack.asm        # The op runtime's sm86 kernel pack (op x weight type -> kernel + arguments)
+│       ├── ops_pack.asm        # The op runtime's sm86 kernel pack (op x weight type -> kernel + arguments; ops_qwen35*.inc: Qwen3.5)
 │       └── quant-lab/          # Q2_K/Q3_K/Q5_K/IQ4_NL/IQ4_XS microkernels & roofline lab
 ├── runtime/                    # Vendor-agnostic host runtime (pure NASM, 0 libc)
 │   ├── cli/                    # Unified `llm-asm` CLI (`bin/llm-asm`, ~54 KB)
 │   ├── http-server/            # Zero-libc epoll OpenAI HTTP/1.1 + SSE server (`bin/asm-llm-server`, ~49 KB)
-│   ├── ops/                    # Op runtime: graph programs (Qwen3), kernel-pack rows, QMD encoder (`bin/asm-llm-ops`)
+│   ├── ops/                    # Op runtime: graph programs (Qwen3, Qwen3.5), kernel-pack rows, QMD encoder (`bin/asm-llm-ops`)
 │   └── scheduler/              # Paged KV-cache, Radix Prefix-Cache, Continuous Batching, Speculative Decoding
 ├── tools/
 │   └── sass-toolchain/         # Standalone SM86/SM89 SASS assembler, disassembler & scoreboard verifier
