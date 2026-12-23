@@ -380,6 +380,42 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+%ifdef Q4_ADAPTIVE
+    ; Scale the shared prefill budget by the fraction of slots not
+    ; decoding. Always admit the first whole chunk, even at saturation.
+    cmp eax,2
+    jb .planned
+    mov ecx,eax
+    mov esi,slot_rows
+    xor edi,edi
+    mov r8d,[slot_count]
+.count:
+    cmp dword [rsi+work.kind],SB_DECODE
+    jne .prompt
+    dec r8d
+    jmp .advance
+.prompt:
+    test edi,edi
+    cmovz edi,[rsi+work.count]
+.advance:
+    add esi,work_size
+    dec ecx
+    jnz .count
+    test edi,edi
+    jz .planned
+    cmp r8d,[slot_count]
+    je .planned
+    mov ecx,eax
+    mov eax,[prefill_limit]
+    imul eax,r8d
+    xor edx,edx
+    div dword [slot_count]
+    cmp eax,edi
+    cmovb eax,edi
+    mov [slot_budget],eax
+    mov eax,ecx
+.planned:
+%endif
 %ifdef Q4_BUDGET
     ; Zero budget lets all decodes run and parks the cursor on the
     ; first prefill. That slot gets the full budget on the next STEP.

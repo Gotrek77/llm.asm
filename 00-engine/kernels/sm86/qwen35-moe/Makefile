@@ -127,6 +127,9 @@ test-slots: $(BUILD)/syscalls.o | $(BUILD)
 	nasm -Werror -f elf64 -DQ4_BUDGET -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-budget.o tests/slot_http.asm
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-budget $(BUILD)/slot-budget.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_budget.py $(BUILD)/slot-budget
+	nasm -Werror -f elf64 -DQ4_ADAPTIVE -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-adaptive.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-adaptive $(BUILD)/slot-adaptive.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_adaptive.py $(BUILD)/slot-adaptive
 ifneq (,$(wildcard kv_cover.inc))
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-kv.o tests/test_slot_kv.asm
 	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(SLOT_OBJS)

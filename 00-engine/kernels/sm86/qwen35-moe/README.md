@@ -447,6 +447,15 @@ another 4 MiB with SERVE_REPLAY for raw prompts (8 MiB total).
 completed decode rows in one submission. `chain` is the largest linked
 group that completed in that STEP, or zero for unlinked work.
 
+Add `-DQ4_ADAPTIVE` to `-DQ4_MIXED` to reduce prefill work when slots
+are decoding. With a mix of prompts and decoders, the budget is the
+chunk limit times the share of configured slots not decoding, rounded
+down. For example, two decoders in four slots leave 256 of 512 tokens.
+The first whole chunk always fits, so a long prompt still makes progress.
+This can spread short prompts across more steps, delaying their first
+token. Steps without decoders keep the normal budget. The optional
+one-step deferral below still takes priority.
+
 Add `-DQ4_BUDGET` to `-DQ4_MIXED` to let **all** planned decode rows
 advance once before the first pending non-final prefill chunk. The next
 STEP must run that entire chunk before any further deferral. Cancelling
