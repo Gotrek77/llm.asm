@@ -69,6 +69,12 @@
 ; ----------------------------------------------------------------------------
 wm_init:
     push rbx
+    mov eax,[height]                    ; the panes are laid out for 800 lines
+    sub eax,800
+    jns .extra
+    xor eax,eax
+.extra:
+    mov [wm_extra_h],eax
     call os_theme_init
     call app_fs_init
     mov byte [tui_active],1
@@ -273,7 +279,9 @@ wm_chat_replay:
     mov dword [vp_x0],WM_CHAT_X0
     mov dword [vp_x1],WM_CHAT_X1
     mov dword [scroll_top],WM_CHAT_Y0
-    mov dword [vp_y1],WM_CHAT_Y1
+    mov eax,[wm_extra_h]
+    add eax,WM_CHAT_Y1
+    mov [vp_y1],eax
     mov dword [cursor_x],WM_CHAT_X0
     mov dword [cursor_y],WM_CHAT_Y0
 
@@ -369,6 +377,7 @@ wm_chat_geom:
     inc eax                             ; columns
     push rax
     mov eax,WM_CHAT_Y1-WM_CHAT_Y0
+    add eax,[wm_extra_h]
     sub eax,ecx
     xor edx,edx
     div ecx
@@ -522,6 +531,7 @@ wm_chat_render_at:
     mov esi,WM_LEFT_Y+2
     mov edx,WM_LEFT_W-4
     mov ecx,WM_LEFT_H-4
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
     mov byte [font_scale],2
@@ -635,7 +645,9 @@ wm_chat_render_at:
     call wm_glyph_dec
     lea rdi,[k_wm_sb_b]
     call wm_glyph_str
-    mov dword [vp_y1],WM_CHAT_Y1
+    mov eax,[wm_extra_h]
+    add eax,WM_CHAT_Y1
+    mov [vp_y1],eax
     movzx edi,byte [wm_cur_ctag]
     call os_theme_tag_color
     mov [foreground],eax
@@ -705,6 +717,7 @@ wm_chat_go_live:
     mov esi,WM_LEFT_Y+2
     mov edx,WM_LEFT_W-4
     mov ecx,WM_LEFT_H-4
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
     call wm_chat_replay
@@ -819,6 +832,7 @@ wm_draw_focus_borders:
     mov esi,WM_LEFT_Y
     mov edx,WM_LEFT_W
     mov ecx,WM_LEFT_H
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     mov r9d,2
     call fb_border_thick
@@ -827,6 +841,7 @@ wm_draw_focus_borders:
     mov esi,WM_RIGHT_Y
     mov edx,WM_RIGHT_W
     mov ecx,WM_RIGHT_H
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CANVAS]
     mov r9d,2
     call fb_border_thick
@@ -843,6 +858,7 @@ wm_draw_focus_borders:
     mov esi,WM_LEFT_Y
     mov edx,WM_LEFT_W
     mov ecx,WM_LEFT_H
+    add ecx,[wm_extra_h]
     call fb_border_thick
 
     ; Right Pane border
@@ -857,6 +873,7 @@ wm_draw_focus_borders:
     mov esi,WM_RIGHT_Y
     mov edx,WM_RIGHT_W
     mov ecx,WM_RIGHT_H
+    add ecx,[wm_extra_h]
     call fb_border_thick
 
     ; Left pane top-left dynamic title chip: " CHAT :: <ModelName> "
@@ -1650,12 +1667,14 @@ wm_render_right_pane:
 wm_draw_bottom_bar:
     xor edi,edi
     mov esi,770
+    add esi,[wm_extra_h]
     mov edx,[width]
     mov ecx,30
     mov r8d,[os_theme+TH_BG_BAR]
     call fb_rect
     xor edi,edi
     mov esi,770
+    add esi,[wm_extra_h]
     mov edx,[width]
     mov ecx,1
     mov r8d,[os_theme+TH_BORDER]
@@ -1663,6 +1682,7 @@ wm_draw_bottom_bar:
 
     mov edi,16
     mov esi,781
+    add esi,[wm_extra_h]
     lea rdx,[k_wm_foot_l]
     mov ecx,[os_theme+TH_MUTED]
     mov r8d,[os_theme+TH_BG_BAR]
@@ -1670,6 +1690,7 @@ wm_draw_bottom_bar:
 
     mov edi,836
     mov esi,781
+    add esi,[wm_extra_h]
     lea rdx,[k_wm_foot_r]
     mov ecx,[os_theme+TH_ACCENT]
     mov r8d,[os_theme+TH_BG_BAR]
@@ -1701,6 +1722,7 @@ wm_redraw_all:
     mov esi,WM_LEFT_Y+2
     mov edx,WM_LEFT_W-4
     mov ecx,WM_LEFT_H-4
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
 
@@ -1732,6 +1754,7 @@ wm_clear_chat:
     mov esi,WM_LEFT_Y+2
     mov edx,WM_LEFT_W-4
     mov ecx,WM_LEFT_H-4
+    add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
     mov byte [font_scale],2
@@ -2246,6 +2269,7 @@ wm_mouse_event:
     ; Footer hints (wm_draw_bottom_bar: y 770..799, 8 px text from x 16) act as the keys do:
     ; "TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat"
     lea eax,[r13d-770]
+    sub eax,[wm_extra_h]
     cmp eax,30
     jae .topbar
     cmp r12d,16
@@ -2311,7 +2335,9 @@ wm_mouse_event:
 .panes:
     cmp r13d,WM_LEFT_Y
     jb .app
-    cmp r13d,WM_LEFT_Y+WM_LEFT_H
+    mov eax,[wm_extra_h]
+    add eax,WM_LEFT_Y+WM_LEFT_H
+    cmp r13d,eax
     jae .app
     cmp r12d,WM_LEFT_X
     jb .app

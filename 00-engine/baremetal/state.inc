@@ -313,6 +313,7 @@ q35_env:        resq 32
 vp_x0:          resd 1
 vp_x1:          resd 1
 vp_y1:          resd 1
+wm_extra_h:     resd 1                  ; screen lines beyond the 800 of the layout
 tui_active:     resb 1
 hud_cur_gpu_pct: resb 1
 hud_idle_cnt:   resb 1
