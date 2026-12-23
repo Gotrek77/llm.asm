@@ -391,6 +391,34 @@ long contexts where eager allocation can use 2 MiB pages.
 
 Run `make test-kv-cover` on Linux x86-64 to check coverage and handle cleanup without a GPU.
 
+## Stream completed slots during a decode chain
+
+On SM86 and SM89, add `-DQ4_SLOT_ASYNC` to `-DQ4_MIXED`. Use
+`--slot-stream` for token IDs or add `-DQ4_HTTP` for `--slot-http` pieces.
+
+```sh
+make BUILD=async SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC"
+python3 -B tests/test_slot_stream.py async/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16
+```
+
+For two or more consecutive decode rows, the engine submits one linked
+chain in reply order, last planned row first. Each argmax signals its own
+completion. The CPU can record and send that slot's result while the GPU
+runs the remaining rows. The engine waits for the last release before it
+restores the links and sends the STEP mask or ACK. A failed write also
+drains the chain. CANCEL and EOF take effect between commands.
+
+This can reduce the wait for the first piece of a STEP. Each intermediate
+row adds a semaphore write. The bundled HTTP server still waits for ACK before
+it finishes a response. This option never starts a future STEP. Single
+rows and prefill stay synchronous. The shared output head in
+`-DQ4_BATCH_HEAD` does not support separate releases. Omit `GGML_COMMON`
+because the GSQ build can stage input embeddings in a shared buffer.
+
+Run `make test-slot-async` on Linux x86-64 without a GPU. The fixture
+advances one simulated argmax at a time and checks pipe writes between
+releases, including slot reuse and output failure.
+
 ## Two-row Q6_K projection (SM86/89)
 
 Build with `-DQ4_BATCH_HEAD` to assemble `k_gemm_q6_k_q8_1_b2`.

@@ -5,6 +5,9 @@ section .rodata
 slots_opt: db '--slot-stream',0
 slot_count_opt: db '--slots',0
 slot_trace_opt: db '--slot-trace',0
+%ifdef Q4_SLOT_ASYNC
+slot_ignore_pipe: dq 1,0,0,0
+%endif
 %ifdef Q4_HTTP
 %include "host_slot_http.inc"
 %endif
@@ -125,6 +128,17 @@ slot_loop:
     jne usage_error
     cmp qword [gen_count],0
     je usage_error
+%ifdef Q4_SLOT_ASYNC
+    ; A closed pipe must return EPIPE so we can fence before teardown.
+    mov eax,13
+    mov edi,13
+    mov esi,slot_ignore_pipe
+    xor edx,edx
+    mov r10d,8
+    syscall
+    test eax,eax
+    js usage_error
+%endif
 .allocate:
     mov edi,[slot_current]
     inc edi
@@ -356,6 +370,9 @@ slot_largest: resd 1
 pair_hold: resb 1
 alignb 8
 slot_queued: resd 1
+%ifdef Q4_SLOT_ASYNC
+slot_inflight: resd 1
+%endif
 slot_roots: resq SLOT_MAX
 slot_tails: resq SLOT_MAX
 %endif
@@ -525,6 +542,9 @@ slot_step:
     mov rax,[slot_cursor]
     mov edi,[rax+work.slot]
     call slot_select
+%ifdef Q4_SLOT_ASYNC
+    call slot_wait_row
+%endif
     mov rax,[state_va]
     mov eax,[rax+12]
     jmp .record
@@ -629,7 +649,7 @@ slot_done:
 %ifdef Q4_BATCH_HEAD
 %include "host_batch_head.inc"
 %endif
-; RDI = tail of the current private graph. Only the final argmax signals.
+; RDI = tail of the current private graph.
 slot_queue_decode:
     mov ecx,[slot_queued]
     mov rax,[dec_pool]
@@ -640,6 +660,31 @@ slot_queue_decode:
     inc dword [slot_queued]
     ret
 .submit:
+%ifdef Q4_SLOT_ASYNC
+    ; The wire order is last row first. Keep each argmax's SYSMEMBAR
+    ; release enabled, with increasing payloads on the shared semaphore.
+    mov rdi,[slot_roots+rcx*8]
+    mov rsi,[sequence]
+    sub rsi,rcx
+.link:
+    mov rdx,[slot_tails+rcx*8]
+    mov rax,[slot_roots+rcx*8-8]
+    shr rax,8
+    mov [rdx+104],rsi
+    mov [rdx+QMD_DEP0_PTR_OFF],eax
+    or dword [rdx+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    inc rsi
+    dec ecx
+    jnz .link
+    mov rdx,[slot_tails]
+    mov [rdx+104],rsi
+    sfence
+    mov byte [dec_inv_all],1
+    call submit_decode
+    mov ecx,[slot_queued]
+    mov [slot_inflight],ecx
+    call slot_wait_row
+%else
     mov rdi,[slot_roots]
 %ifdef Q4_BATCH_HEAD
     cmp qword [batch_head_pool],0
@@ -673,6 +718,7 @@ slot_queue_decode:
 .completed:
     mov byte [dec_inv_all],1
     sfence
+%endif
     mov eax,[slot_queued]
     inc eax
     cmp eax,[slot_largest]
@@ -680,6 +726,36 @@ slot_queue_decode:
     mov [slot_largest],eax
 .done:
     ret
+%ifdef Q4_SLOT_ASYNC
+slot_wait_row:
+    mov ecx,[slot_queued]
+    test ecx,ecx
+    jz slot_drain
+    mov rdi,[ctrl]
+    add rdi,0x2000
+    mov rsi,[sequence]
+    sub rsi,rcx
+    jmp gpu_wait_u64
+
+slot_drain:
+    cmp dword [slot_inflight],0
+    je .done
+    mov rdi,[ctrl]
+    add rdi,0x2000
+    mov rsi,[sequence]
+    call gpu_wait_u64
+    mov ecx,[slot_inflight]
+.restore:
+    mov rdx,[slot_tails+rcx*8]
+    and dword [rdx+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    dec ecx
+    jnz .restore
+    sfence
+    mov byte [dec_inv_all],1
+    mov dword [slot_inflight],0
+.done:
+    ret
+%endif
 %endif
 
 section .data

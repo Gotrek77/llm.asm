@@ -1,6 +1,20 @@
 bits 64
 default rel
 %define CHUNK 512
+%ifdef Q4_SLOT_ASYNC
+%ifndef Q4_MIXED
+%fatal "Q4_SLOT_ASYNC requires Q4_MIXED"
+%endif
+%ifdef SASS_SM120
+%fatal "Q4_SLOT_ASYNC requires SM86 or SM89 linked graphs"
+%endif
+%ifdef Q4_BATCH_HEAD
+%fatal "Q4_SLOT_ASYNC requires a separate argmax tail per slot"
+%endif
+%ifdef QWEN4_GSQ
+%fatal "Q4_SLOT_ASYNC requires private input staging; omit GGML_COMMON"
+%endif
+%endif
 %ifdef Q4_HTTP
 %ifndef Q4_MIXED
 %error Q4_HTTP requires Q4_MIXED
@@ -588,6 +602,11 @@ number_limited:
 usage_error:
     lea rdi,[usage]
 fatal:
+%ifdef Q4_SLOT_ASYNC
+    push rdi
+    call slot_drain
+    pop rdi
+%endif
     call sys_write_str
 %ifdef PAGED_KV
     call kv_release

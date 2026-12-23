@@ -135,6 +135,16 @@ ifneq (,$(wildcard kv_cover.inc))
 	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(SLOT_OBJS)
 	$(BUILD)/slot-kv
 endif
+
+.PHONY: test-slot-async
+test-decode-checks: test-slot-async
+test-slot-async: test-slots
+	nasm -Werror -f elf64 -DQ4_SLOT_ASYNC -I../../../runtime/http-server/ -o $(BUILD)/slot-async.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-async $(BUILD)/slot-async.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_async.py $(BUILD)/slot-async
+	python3 -B tests/test_multi_slots.py $(BUILD)/slot-async
+	$(MAKE) BUILD=$(BUILD)/async SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC" $(BUILD)/async/main.o
+
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
 	$(DISASM) -b SM86 $(BUILD)/sm86.bin >$(BUILD)/sm86.dis

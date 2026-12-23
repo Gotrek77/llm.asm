@@ -45,6 +45,11 @@ processed: resq 1
 text_ids: resd TEXT_CAP
 input_line: resb TEXT_CAP+1
 piece: resb 1
+%ifdef Q4_SLOT_ASYNC
+alignb 8
+sequence: resq 1
+active_qmd: resq 1
+%endif
 section .text
 global _start
 _start:
@@ -152,6 +157,11 @@ decode_step_and_head:
     mov [rax],edi
     mov dword [rax+12],-1
     mov rdi,[dec_pool]
+%ifdef Q4_SLOT_ASYNC
+    inc qword [sequence]
+    mov rcx,[sequence]
+    mov [rdi+104],rcx
+%endif
     cmp dword [rdi+100],QMD_REL0_FLAGS_64B
     jne fail_gpu
     test dword [rdi+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
@@ -173,6 +183,66 @@ greedy_head:
     mov eax,[rax+12]
     ret
 
+%ifdef Q4_SLOT_ASYNC
+submit_decode_and_wait:
+    call submit_decode
+    mov rdi,peer+0x2000
+    mov rsi,[sequence]
+    jmp gpu_wait_u64
+
+submit_decode:
+    cmp qword [active_qmd],0
+    jne fail_gpu
+    mov [active_qmd],rdi
+    ret
+
+; Advance the device only as far as the requested fence. Merge stderr
+; with stdout to observe each release relative to actual pipe writes.
+gpu_wait_u64:
+    cmp rdi,peer+0x2000
+    jne fail_gpu
+    mov rax,[rdi]
+    cmp rax,rsi
+    jae .done
+    mov rdx,[active_qmd]
+    test rdx,rdx
+    jz fail_gpu
+    cmp dword [rdx+100],QMD_REL0_FLAGS_64B
+    jne fail_gpu
+    inc rax
+    cmp [rdx+104],rax
+    jne fail_gpu
+    mov [rdi],rax
+    mov rax,[rdx]
+    mov ecx,[rax]
+    test ecx,ecx
+    jnz .winner
+    mov ecx,[tok_end]
+.winner:
+    mov [rax+12],ecx
+    xor eax,eax
+    test dword [rdx+QMD_DEP0_CTRL_OFF],1
+    jz .advance
+    mov eax,[rdx+QMD_DEP0_PTR_OFF]
+    shl rax,8
+.advance:
+    mov [active_qmd],rax
+    cmp byte [slot_trace],0
+    jne gpu_wait_u64
+    push rdi
+    push rsi
+    mov eax,1
+    mov edi,2
+    mov esi,release_byte
+    mov edx,1
+    syscall
+    pop rsi
+    pop rdi
+    jmp gpu_wait_u64
+.done:
+    ret
+release_byte: db '!'
+%else
 ; One QMD per slot. Only a reachable node writes its winner.
 submit_decode_and_wait:
     mov ecx,SLOT_MAX
@@ -194,12 +264,16 @@ submit_decode_and_wait:
     cmp rdi,[dec_pool]
     jne fail_gpu
     ret
+%endif
 decode_token_piece:
     mov [piece],dil
     mov esi,piece
     mov edx,1
     ret
 usage_error:
+%ifdef Q4_SLOT_ASYNC
+    call slot_drain
+%endif
 fail_gpu:
     mov edi,1
     jmp exit

@@ -815,6 +815,11 @@ run_static_pool:
 ; Fast pushbuffer submit for persistent decode pool (INV_GLOBAL_DATA + INV_SKED)
 submit_decode_and_wait:
     push rbx
+%ifdef Q4_SLOT_ASYNC
+    call submit_decode
+    jmp decode_wait
+submit_decode:
+%endif
     mov rbx,rdi
 %ifdef SASS_SM120
     call qmd5_delta
@@ -840,7 +845,12 @@ submit_decode_and_wait:
     mov dword [rdi+28],NVC7C0_PCAS_PREFETCH_SCHEDULE
     sfence
     mov esi,8
+%ifdef Q4_SLOT_ASYNC
+    jmp gpu_submit_compute
+decode_wait:
+%else
     call gpu_submit_compute
+%endif
 %ifdef ABI_AHEAD
     cmp byte [abi_inflight],0
     je .sync
