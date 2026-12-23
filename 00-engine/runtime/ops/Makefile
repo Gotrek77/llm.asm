@@ -72,7 +72,8 @@ $(BUILD)/programs.o: families/programs.asm $(wildcard families/*.asm) opg.inc | 
 $(BUILD)/qmd3.o: encoders/qmd3.asm ops.inc $(DENSE)/nvrm_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/ops_pack.o: $(SM86)/ops_pack.asm $(SM86)/ops_qwen35.inc $(SM86)/ops_qwen35_rows.inc ops.inc | $(BUILD)
+$(BUILD)/ops_pack.o: $(SM86)/ops_pack.asm $(SM86)/dense_args.inc $(SM86)/dense_rows.inc $(SM86)/ops_qwen35.inc \
+		$(SM86)/ops_qwen35_rows.inc ops.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/asm-llm-ops: $(OPS_OBJS) $(DENSE_OBJS) | q4k-check

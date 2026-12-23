@@ -9,6 +9,7 @@ kernels with the same shapes for it as for the real file.
 usage: synth_gguf.py MODEL OUT.gguf [--layers N]
   MODEL  qwen3-4b      Qwen3-4B Q4_K_M (llama-quantize's type mix)
          qwen3-0.6b    Qwen3-0.6B Q8_0
+         qwen2.5-3b    Qwen2.5-3B Q4_K_M (q, k and v biases, no q / k norm)
          qwen35-0.8b   Qwen3.5-0.8B Q8_0 (hybrid: 3 DeltaNet + 1 attention layer)
          qwen35-4b     Qwen3.5-4B Q4_K_M (Unsloth's type mix); layer 1 has a norm
                        between ffn_gate and ffn_up, so gate and up are apart
@@ -98,6 +99,35 @@ def qwen3(c, layers, mix):
     return meta, t, 151643, QWEN_SPECIAL, tok
 
 
+def qwen2(c, layers, mix):
+    d, ff, hq, hkv, hd = c["dim"], c["ff"], c["heads"], c["kv_heads"], c["dim"] // c["heads"]
+    t = [("output_norm.weight", (d,), F32),
+         ("token_embd.weight", (d, c["vocab"]), mix("embd", 0))]
+    for i in range(layers):
+        p = "blk.%d." % i
+        t += [(p + "attn_k.bias", (hkv * hd,), F32),
+              (p + "attn_k.weight", (d, hkv * hd), mix("k", i)),
+              (p + "attn_norm.weight", (d,), F32),
+              (p + "attn_output.weight", (hq * hd, d), mix("o", i)),
+              (p + "attn_q.bias", (hq * hd,), F32),
+              (p + "attn_q.weight", (d, hq * hd), mix("q", i)),
+              (p + "attn_v.bias", (hkv * hd,), F32),
+              (p + "attn_v.weight", (d, hkv * hd), mix("v", i)),
+              (p + "ffn_down.weight", (ff, d), mix("down", i)),
+              (p + "ffn_gate.weight", (d, ff), mix("gate", i)),
+              (p + "ffn_norm.weight", (d,), F32),
+              (p + "ffn_up.weight", (d, ff), mix("up", i))]
+    meta = {"general.architecture": "qwen2", "general.name": c["name"] + " (synthetic)",
+            "qwen2.block_count": layers, "qwen2.context_length": 32768,
+            "qwen2.embedding_length": d, "qwen2.feed_forward_length": ff,
+            "qwen2.attention.head_count": hq, "qwen2.attention.head_count_kv": hkv,
+            "qwen2.rope.freq_base": 1000000.0, "qwen2.attention.layer_norm_rms_epsilon": 1e-6}
+    tok = {"tokenizer.ggml.pre": "qwen2", "tokenizer.ggml.eos_token_id": 151645,
+           "tokenizer.ggml.padding_token_id": 151643, "tokenizer.ggml.bos_token_id": 151643,
+           "tokenizer.ggml.add_bos_token": False}
+    return meta, t, 151643, QWEN_SPECIAL[:22], tok
+
+
 def qwen35(c, layers, mix):
     d, ff, hq, hkv, hd = c["dim"], c["ff"], c["heads"], c["kv_heads"], 256
     inner, groups, rank, state = c.get("inner", 2048), 16, c.get("rank", 16), 128
@@ -183,6 +213,8 @@ MODELS = {
                              vocab=151936, layers=36), q4_k_m),
     "qwen3-0.6b": (qwen3, dict(name="Qwen3-0.6B", dim=1024, ff=3072, heads=16, kv_heads=8,
                                vocab=151936, layers=28), lambda n: lambda role, i: Q8_0),
+    "qwen2.5-3b": (qwen2, dict(name="Qwen2.5-3B-Instruct", dim=2048, ff=11008, heads=16, kv_heads=2,
+                               vocab=151936, layers=36), q4_k_m),
     "qwen35-0.8b": (qwen35, dict(name="Qwen3.5-0.8B", dim=1024, ff=3584, heads=8, kv_heads=2,
                                  vocab=248320, layers=24), None),
     "qwen35-4b": (qwen35, dict(name="Qwen3.5-4B", dim=2560, ff=9216, heads=16, kv_heads=4,

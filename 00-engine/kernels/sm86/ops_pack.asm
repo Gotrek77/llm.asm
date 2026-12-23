@@ -115,12 +115,13 @@ ROW OP_QUANT,  WT_NONE, LA, MANY, FAM_QWEN3, FMT_Q8, FMT_Q8S, PC_ANY, 0, 0, k_q8
 ROW OP_SWIGLU, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_Q8, PC_ANY, p_glu_rows, 0, k_swiglu_quant_q8_batch, 32, 0x400, 256, 1, a_swiglu_q8b, s_gx_bpad, 0, 0
 ROW OP_MATMUL, WT_Q4_K, LP, MANY, FAM_QWEN3, FMT_F16P, FMT_F32, PC_ANY, 0, 0, k_gemm_q4_k_hmma_sm86, 128, 0x4000, 128, 1, a_gemm_hmma, s_gemm_q4k, 0, 0
 ROW OP_MATMUL, WT_Q6_K, LP, MANY, FAM_QWEN3, FMT_F16P, FMT_F32, PC_ANY, 0, 0, k_gemm_q6_k_hmma_sm86, 128, 0x4000, 128, 1, a_gemm_hmma, s_gemm_q6k, 0, 0
-ROW OP_ROPE_KV, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_F32, PC_ANY, 0, 0, k_qk_norm_rope_kv_batch_f16, 40, 0x400, 32, 1, a_rope_b, s_gy_b, 0, 0
+ROW OP_ROPE_KV, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_F32, PC_ANY, p_rope_plain, 0, k_qk_norm_rope_kv_batch_f16, 40, 0x400, 32, 1, a_rope_b, s_gy_b, 0, 0
 ROW OP_ATTENTION, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_F16P, PC_ANY, 0, 0, k_causal_gqa_batch_f16_outf16, 64, 0x4000, 256, 1, a_attn_b_f16p, s_attn_f16p, 0, 0
 ROW OP_ATTENTION, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_Q8, PC_ANY, 0, 0, k_causal_gqa_batch_f16, 64, 0x4000, 256, 1, a_attn_b_q8, s_attn_q8, 0, 0
 ROW OP_SWIGLU, WT_NONE, LA, MANY, FAM_QWEN3, FMT_F32, FMT_F16P, PC_ANY, 0, 0, k_swiglu_batch_outf16, 32, 0x400, 256, 1, a_swiglu_b, s_gy_b, 0, 0
 ; the last row of a chunk (the head reads one row)
 ROW OP_LAST_ROW, WT_NONE, LA, ONE, FAM_QWEN3, FMT_F32, FMT_F32, PC_ANY, 0, 0, k_copy_last_x, 24, 0x400, 256, 1, a_last_row, 0, 0, 0
+%include "dense_rows.inc"
 pack_table_end:
 
 ; ---------------------------------------------------------------------------
@@ -926,7 +927,12 @@ cv_q6k:
 ; row) -> eax 1 match
 ; ---------------------------------------------------------------------------
 ; the decode attention reads the q|k|v the RoPE row wrote, into its own output
+; (no biases or gates: dense_rows.inc's rows take those)
 p_attn_pair:
+    xor eax,eax
+    test dword [rdi+ATA_FLAGS],ATF_BIAS | ATF_QGATE | ATF_GATE
+    jnz p_attn_pair_any.r
+p_attn_pair_any:
     xor eax,eax
     test rdx,rdx
     jz .r
@@ -1291,3 +1297,4 @@ pack_aside:
     ret
 
 %include "ops_qwen35.inc"
+%include "dense_args.inc"

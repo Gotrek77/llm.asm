@@ -150,6 +150,12 @@
  %define OPG_KK_%1_rot          1
  %define OPG_KO_%1_maxseq       152
  %define OPG_KK_%1_maxseq       1
+ %define OPG_KO_%1_bq           128
+ %define OPG_KK_%1_bq           6
+ %define OPG_KO_%1_bk           136
+ %define OPG_KK_%1_bk           6
+ %define OPG_KO_%1_bv           144
+ %define OPG_KK_%1_bv           6
 %endmacro
 OPG_ATTKEYS rope_kv
 OPG_ATTKEYS attention

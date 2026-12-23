@@ -3,7 +3,8 @@
 # a GPU (tools/trace: the tracing NVRM, synthetic GGUFs, cmp.py):
 #  1. Qwen3-4B Q4_K_M, asm-llm-ops vs asm-llm-gpu --kv-fp16: a short prompt
 #     (one chunk) and a long one (two chunks), 8 tokens each; --bench-pp 513
-#     --bench-tg 4 (a one-token last chunk). cmp.py: no difference.
+#     --bench-tg 4 (a one-token last chunk). cmp.py: no difference. The same
+#     two prompts on Qwen2.5-3B Q4_K_M (the q / k / v bias rows).
 #  2. Qwen3.5-0.8B Q8_0, asm-llm-ops vs qwen35 (whose KV cache is FP16 by
 #     default): the short and the long prompt, 8 tokens each, a one-token
 #     prompt, and --bench. Qwen3.5-4B Q4_K_M (the K-quant rows: Q4_K / Q5_K /
@@ -29,7 +30,7 @@ export LLM_OPS_DENSE="$dense" LLM_OPS_HYBRID="$q35"    # (the fallbacks: the tra
 make -s -C "$e/kernels/sm86/dense" build/asm-llm-gpu-trace
 make -s -C "$e/kernels/sm86/qwen35-moe" build/qwen35-trace
 mkdir -p "$tr/build"
-for m in qwen3-4b qwen3-0.6b qwen35-0.8b qwen35-4b; do
+for m in qwen3-4b qwen3-0.6b qwen2.5-3b qwen35-0.8b qwen35-4b; do
 	[ -f "$tr/build/$m.gguf" ] || (cd "$tr" && python3 -B synth_gguf.py $m build/$m.gguf)
 done
 out=$ops/build/trace
@@ -46,8 +47,9 @@ run() {
 	mkdir -p "$d"; cp "$b" "$d/engine"
 	(cd "$d" && ./engine "$@" > out.txt 2>&1) || { tail -5 "$d/out.txt"; echo "test_trace: $d failed"; rc=1; }
 }
+# same A B [CMP OPTIONS]
 same() {
-	python3 -B "$tr/cmp.py" "$out/$1/engine" "$out/$1/trace.bin" "$out/$2/engine" "$out/$2/trace.bin" > "$out/$2.cmp" 2>&1 \
+	python3 -B "$tr/cmp.py" "$out/$1/engine" "$out/$1/trace.bin" "$out/$2/engine" "$out/$2/trace.bin" ${3:-} > "$out/$2.cmp" 2>&1 \
 		&& echo "$2: $(head -1 "$out/$2.cmp"), $(tail -1 "$out/$2.cmp")" \
 		|| { head -20 "$out/$2.cmp"; echo "test_trace: $2 differs from $1"; rc=1; }
 }
@@ -61,6 +63,19 @@ same dense-long ops-long
 run dense-tail "$dense" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
 run ops-tail "$me" -m "$m4" --gpu 0 --kv-fp16 --bench-pp 513 --bench-tg 4
 same dense-tail ops-tail
+# the dense family's other programs (the engine fallback disabled: a fallback
+# by mistake fails; --worder: the dense engine keeps room for q / k norms)
+dpair() {
+	n=$1; shift
+	run dense-$n "$dense" "$@"
+	h=$LLM_OPS_DENSE; LLM_OPS_DENSE=/nonexistent
+	run ops-$n "$me" "$@"
+	LLM_OPS_DENSE=$h
+	same dense-$n ops-$n --worder
+}
+m25=$tr/build/qwen2.5-3b.gguf
+dpair 25-short -m "$m25" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$short"
+dpair 25-long -m "$m25" --gpu 0 --kv-fp16 --raw --tokens -n 8 -p "$long"
 # 2. Qwen3.5 (the engine fallback disabled: a fallback by mistake fails)
 m35=$tr/build/qwen35-0.8b.gguf
 pair() {

@@ -66,11 +66,12 @@ since `qwen35`'s KV cache is FP16 too. Anything else (another option, no
 by the rules above: the file's engine runs it (`qwen35`, when the probe
 read the file's architecture). A GPU timeout exits 1 here too.
 
-Today there are two programs on sm86: `qwen3` with the dense family's rows,
-Q4_K and Q6_K projections (Qwen3 Q4_K_M files), and `qwen35` with the qwen35
-engine's rows, Q8_0, Q4_K, Q5_K and Q6_K projections (Qwen3.5 dense Q8_0 and
-Q4_K_M files). A Qwen3 file with Q8_0 projections, a Qwen3.5 file with other
-types, and MoE files go to their engines.
+Today there are three programs on sm86: `qwen3` and `qwen2` with the dense
+family's rows, Q4_K and Q6_K projections (Qwen3, Qwen2 and Qwen2.5 Q4_K_M
+files with a head dim of 128, as the dense engine takes), and `qwen35` with
+the qwen35 engine's rows, Q8_0, Q4_K, Q5_K and Q6_K projections (Qwen3.5
+dense Q8_0 and Q4_K_M files). A Qwen3 or Qwen2 file with Q8_0 projections, a
+Qwen3.5 file with other types, and MoE files go to their engines.
 `llm-asm` is unchanged; `LLM_ASM_DENSE=bin/asm-llm-ops` routes its dense runs
 here.
 
@@ -114,6 +115,7 @@ tensors with the types served, activations (`rows`: one per token of a
 chunk), per-layer state (the KV cache), RoPE tables, the context's size, and
 the `forward` and `head` graphs (op calls, `for L in ...`, `if ... else ...
 end`; `B` is the graph's rows, `CHUNK` 1 in a prompt chunk's graph).
+`qwen2` is `qwen3` with q, k and v biases and no q / k norm.
 
 `tests/opdump.py PROGRAM.opb` prints a program with every expression written
 out and checks every count, offset and reference; `make test-programs`
@@ -183,8 +185,8 @@ encoder.
 
 `make -C 00-engine/runtime/ops test-trace` (CI, engine job) links
 `asm-llm-ops` against `tools/trace`'s tracing NVRM and compares its launch
-stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B Q4_K_M
-file, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
+stream with `asm-llm-gpu --kv-fp16` on the same synthetic Qwen3-4B and
+Qwen2.5-3B Q4_K_M files, and with `qwen35` on a synthetic Qwen3.5-0.8B Q8_0 file (`--bench`
 too): kernel, grid, block, registers, shared memory, carveout, prefetch and
 every constant-bank dword, pointers mapped one to one; and checks that the
 runs it does not take give their engine's own trace: a Qwen3-0.6B Q8_0 file

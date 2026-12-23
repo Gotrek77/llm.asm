@@ -2,7 +2,7 @@
 """Compare two launch traces (trace_nvrm.asm) launch by launch, or list one.
 
   cmp.py OLD_BIN OLD_TRACE NEW_BIN NEW_TRACE [--all] [--max N] [--n N]
-         [--skip-old K] [--skip-new K] [--wshift] [--hashes]
+         [--skip-old K] [--skip-new K] [--wshift] [--worder] [--hashes]
   cmp.py --list BIN TRACE [--all]
   cmp.py --digest NAME BIN TRACE
 
@@ -25,6 +25,10 @@ kernel: the lines of baseline.txt.
   --n N          compare the first N launches only
   --skip-old K / --skip-new K   drop the first K launches of a stream
   --wshift       the weights may sit at another, constant offset
+  --worder       the weights (here the largest allocation: asm-llm-gpu maps
+                 them and copies nothing by DMA) may sit at other offsets, in
+                 the same order and a launch's own at the same distances (it
+                 leaves room in a layer for q / k norms the file has not)
   --hashes       also compare the bytes the host wrote: each DMA copy (D) and,
                  at each submit, each CPU-visible allocation's hash (H); the
                  kernel images and the allocations that hold the QMDs and
@@ -49,6 +53,12 @@ PREFIX = "q35_"                                        # (that copy's symbols)
 # A float (1/dim) at an even dword, below a dword its kernel does not read: with
 # an address's high half left there, the pair can look like a pointer.
 FLOAT_AT = {"k_rmsnorm_256": 0x20, "k_norm_quant256": 0x20}
+# The dense attention kernels' q and k norm pointers and the flag that says
+# there are such norms: with a flag of 0 the kernel does not use the pointers.
+NORM_AT = {"k_fused_qk_rope_gqa_f16": (0x20, 0x28, 0x70),
+           "k_fused_qk_rope_gqa_bias_f16": (0x20, 0x28, 0x70),
+           "k_qk_norm_rope_kv_batch_f16": (0x8, 0x10, 0x58),
+           "k_qk_norm_rope_kv_batch_bias_f16": (0x8, 0x10, 0x58)}
 
 
 def symbols(binary):
@@ -212,6 +222,7 @@ def main():
     ap.add_argument("--skip-old", type=int, default=0)
     ap.add_argument("--skip-new", type=int, default=0)
     ap.add_argument("--wshift", action="store_true")
+    ap.add_argument("--worder", action="store_true")
     ap.add_argument("--hashes", action="store_true")
     ap.add_argument("--digest", action="store_true")
     a = ap.parse_args()
@@ -246,14 +257,34 @@ def main():
     B, bof, bal, bw, _, bh = load(a.files[2], a.files[3], a.all)
     A, B = A[a.skip_old:], B[a.skip_new:]
     print("launches: old %d, new %d" % (len(A), len(B)))
+    if a.worder:
+        aw, bw = (max(range(len(x)), key=lambda i: x[i][1]) for x in (aal, bal))
     wshift = [None if a.wshift else 0]
     o2n, n2o = {}, {}
+    order = []                                     # --worder: (old, new) weight offsets, sorted
+    lshift = [None]                                # and the launch's shift
+
+    def in_order(wo, wn):
+        if lshift[0] is None:
+            lshift[0] = wo - wn
+        if wo - wn != lshift[0]:
+            return False
+        i = bisect.bisect_left(order, (wo, wn))
+        if i < len(order) and order[i] == (wo, wn):
+            return True
+        if (i and (order[i - 1][0] == wo or order[i - 1][1] >= wn)) or \
+           (i < len(order) and (order[i][0] == wo or order[i][1] <= wn)):
+            return False
+        order.insert(i, (wo, wn))
+        return True
 
     def ptr_ok(vo, vn):
         io = aof(vo) if vo > 0x100000 else None
         inn = bof(vn) if vn > 0x100000 else None
         if io is None or inn is None:
             return None
+        if io == aw and inn == bw and a.worder:
+            return in_order(vo - aal[aw][0], vn - bal[bw][0])
         if io == aw and inn == bw:
             d = (vo - aal[aw][0]) - (vn - bal[bw][0])
             if wshift[0] is None:
@@ -276,8 +307,14 @@ def main():
             bad.append("kernel %s vs %s" % (ka, kb))
         if sa != sb:
             bad.append("shape %s vs %s" % (sa, sb))
+        lshift[0] = None
+        qn, kn, flag = NORM_AT.get(ka, (0, 0, 0))
+        unused = (qn // 4, kn // 4) if flag and not pa[flag // 4] and not pb[flag // 4] else ()
         i = 0
         while i < 64:
+            if i in unused:
+                i += 2
+                continue
             if i % 2 == 0 and FLOAT_AT.get(ka) != i * 4:
                 vo = pa[i] | (pa[i + 1] << 32)
                 vn = pb[i] | (pb[i + 1] << 32)
