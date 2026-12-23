@@ -125,8 +125,9 @@ class Bf16Ref:
 
     def _acc(self, key, x):
         if self.stats is not None:
-            x = x.astype(np.float64)
-            self.stats[key] = self.stats.get(key, 0.0) + np.sum(x * x, axis=0)
+            # Widen before squaring without allocating a second full activation matrix.
+            squares = np.square(x, dtype=np.float64)
+            self.stats[key] = self.stats.get(key, 0.0) + np.sum(squares, axis=0)
 
     def t(self, name):
         return self.checkpoint.read_f32(name)

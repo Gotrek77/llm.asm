@@ -72,6 +72,19 @@ class MemoryReference(eq.Bf16Ref):
 
 
 class ActivationCalibrationTests(unittest.TestCase):
+    def test_moments_widen_before_squaring_and_preserve_projector_inputs(self):
+        ref = MemoryReference()
+        ref.stats = {}
+        # The projection still uses these values after statistics collection.
+        x = np.array([[1e20, -3.5], [-1e20, 2.25]], dtype=np.float32)
+        original = x.copy()
+        expected = (x.astype(np.float64) ** 2).sum(axis=0)
+        with np.errstate(over="raise"):
+            ref._acc("0.down", x)
+            ref._acc("0.down", x)
+        np.testing.assert_array_equal(x, original)
+        np.testing.assert_array_equal(ref.stats["0.down"], 2 * expected)
+
     def test_calibration_cli_skips_vocabulary_allocation_and_preserves_statistics(self):
         sequences = [[1, 3, 5, 1, 7], [2, 6, 4, 2]]
         expected = MemoryReference()
