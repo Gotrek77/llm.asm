@@ -1708,7 +1708,7 @@ ga102_run_m3:
     call str_eq
     test eax,eax
     jz .chk_reboot
-    mov byte [font_scale],1
+    mov byte [font_scale],0
     mov dword [scroll_top],0
     mov dword [background],0x000a0f18
     mov dword [foreground],0x00ffffff

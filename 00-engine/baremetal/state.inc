@@ -198,7 +198,7 @@ m2_grctx_mem:   resb M2_GRCTX_MEM_BYTES
 ; --- UI & M3 Bare-Metal Qwen3-0.6B Q8_0 Inference State ---
 background:     resd 1
 scroll_top:     resd 1
-font_scale:     resb 1
+font_scale:     resb 1                  ; 0 = log, 1 = 8x8 header text, 2 = chat
 chat_font:      resb 1                  ; CHAT_FONT_* (console.inc), 0 = small
 ps2_shift:      resb 1
 m3_think_mode:  resb 1

@@ -62,7 +62,7 @@ pass_msg: db `R610 / GMMUv2 / Radix3 selftest PASS\r\n`,0
 fail_test: db `selftest FAIL\r\n`,0
 console_ready: db `COM1 RX/TX and GOP console online\r\n`,0
 xhci_ready_msg: db `USB: xHCI HID input ready\r\n`,0
-; Chat font sizes (console.inc CHAT_FONT_*): x scale, y scale, cell width, line pitch
+; Chat and log font sizes (console.inc CHAT_FONT_*): x scale, y scale, cell width, line pitch
 chat_font_tab: db 1,1,8,10, 1,2,8,18, 2,2,16,18
 k_xk_hdr:   db `USB: xHCI `,0
 k_xk_spad:  db ` spad `,0
