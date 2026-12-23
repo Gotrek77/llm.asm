@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from q4_smoke import HOST, TEXT, completion, launch, request, smoke, wait_metric
+from q4_smoke import HOST, TEXT, completion, launch, measure, request, smoke, wait_metric
 
 cmd = [sys.argv[1], "--engine", sys.argv[2], "--model", "qwen4", "--port", "0"]
 
@@ -202,3 +202,16 @@ for width in (2, 4, 8, 16):
     queue_deadline(command, width)
     with launch(command) as port:
         pressure(port, width)
+
+
+with launch(cmd) as port:
+    jobs = [completion("a", 4), completion("b", 6), completion("bad", 0)]
+    result = measure(port, jobs, 2, 120000)
+    assert (result["attempted"], result["completed"], result["failed"]) == (3, 2, 1), result
+    assert result["within_slo"] == 2 and result["goodput_rps"] == 2 / result["seconds"]
+    assert result["output_tokens_s"] == 10 / result["seconds"] and result["p95_e2e_ms"] > 0
+    late = measure(port, [completion("slow", 8)], 1, 1)
+    assert late["completed"] == 1 and late["goodput_rps"] == 0, late
+    failed = measure(port, [completion("bad", 0)], 1, 100)
+    assert failed["p95_e2e_ms"] is None and failed["goodput_rps"] == 0, failed
+    print("HTTP goodput: on time, late, rejected and all failed passed")

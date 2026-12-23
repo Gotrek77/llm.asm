@@ -145,6 +145,21 @@ python3 "$H/q4_smoke.py" --server "$H/build/q4-server" --engine "$K/build/qwen35
 make -C "$H" test-q4  # test peer, no GPU or model
 ```
 
+For a closed-loop benchmark, append `--goodput-ms 2000 --clients 16
+--requests 128 --slots 4` to the smoke command. The engine must support
+the selected slot count. Each client sends another counting prompt after its
+previous response, capped at 32 output tokens per request. The run starts
+after engine readiness, without a warmup. The server returns complete
+responses, so the deadline is for the whole HTTP exchange, not the first token.
+
+`goodput_rps` counts successful responses within the deadline per wall second.
+The denominator includes late and failed attempts. `p95_e2e_ms` uses successful
+responses, including late ones. `failed` includes HTTP errors, invalid responses
+and transport failures; `unavailable` counts the HTTP 503 subset. No successful
+responses gives a null percentile and a nonzero exit. Omit `--goodput-ms` to
+run the original smoke checks.
+
+
 The client launches and stops the server, checks an invalid request,
 sends concurrent 16- and 24-token requests, resets a live request and
 checks deterministic reuse. It prints JSON lines with command, replies,
