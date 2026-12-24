@@ -44,3 +44,22 @@ for size in (2, 512):
     tx = cmd(1, 0, b'A' * 512) + cmd(1, 1, b'B' * size) + cmd(2, 0)
     check(tx, done(1) + done(3) + pair(0, ord('A')) + pair(1, ord('B')) + done(3), width=2)
 print('both one-chunk prompts complete in one step')
+
+# A backpressured consumer need not cancel its request. Neither the
+# prompt nor the first output of the parked row may be consumed.
+def ready(mask):
+    return cmd(5, 0, struct.pack('<I', mask))
+
+
+tx = cmd(1, 0, b'A' * 513) + cmd(1, 15, b'B')
+rx = done(1) + done(0x8001)
+for bad in (cmd(5, 0, b'abc'), ready(1 << 16)):
+    tx += bad
+    rx += pair(0xfffffffe, 0) + done(0x8001)
+tx += ready(0) + ready(0x8000) + ready(1) + ready(1)
+rx += done(0x8001) + pair(15, 66) + done(0x8001) + done(0x8001) + pair(0, 65) + done(0x8001)
+tx += ready(0x8001) + cmd(3, 15) + cmd(1, 15, b'C') + cmd(2, 0)
+rx += pair(15, 66) + pair(0, 65) + done(0x8001) + done(1) + done(0x8001)
+rx += pair(0, 65) + pair(15, 67) + done(0x8001)
+check(tx, rx)
+print('Readiness mask: pause, resume, disjoint rows, cancel and reuse passed')

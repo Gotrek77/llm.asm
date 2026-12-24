@@ -239,6 +239,8 @@ slot_read:
 %endif
     cmp dword [slot_req],1
     je slot_begin
+    cmp dword [slot_req],5
+    je slot_ready
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
@@ -433,11 +435,42 @@ slot_roots: resq SLOT_MAX
 slot_tails: resq SLOT_MAX
 %endif
 section .text
+; A one-round grant leaves parked requests admitted, including their KV.
+slot_ready:
+    cmp dword [slot_req+4],0
+    jne slot_discard
+    cmp dword [slot_req+8],4
+    jne slot_discard
+    mov edi,slot_req+8
+    mov esi,4
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+    mov eax,[slot_req+8]
+    mov ecx,[slot_count]
+    shr eax,cl
+    jnz slot_reject
+    cmp dword [slot_req+8],0
+    je slot_done
 slot_step:
     mov dword [slot_prefills],0
     mov dword [slot_decodes],0
     mov dword [slot_largest],0
     mov rdi,[slot_arena]
+%ifdef Q4_BUDGET
+    ; Other ready prompts can move the cursor while this one is parked.
+    mov ecx,[slot_owed]
+    test ecx,ecx
+    jz .plan
+    dec ecx
+    cmp dword [slot_req],5
+    jne .restore_turn
+    bt [slot_req+8],ecx
+    jnc .plan
+.restore_turn:
+    mov [rdi+arena.cursor],ecx
+.plan:
+%endif
     mov esi,slot_rows
     mov edx,[slot_count]
     mov r8d,[prefill_limit]
@@ -453,6 +486,29 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+    cmp dword [slot_req],5
+    jne .all
+    ; Compact before budgeting or inspecting the next row for a link.
+    mov r8d,[slot_req+8]
+    mov esi,slot_rows
+    mov edi,esi
+    mov edx,eax
+    xor eax,eax
+.filter:
+    test edx,edx
+    jz .all
+    dec edx
+    mov ecx,[rsi+work.slot]
+    bt r8d,ecx
+    jnc .park
+    mov ecx,work_size/8
+    rep movsq
+    inc eax
+    jmp .filter
+.park:
+    add esi,work_size
+    jmp .filter
+.all:
 %ifdef Q4_ADAPTIVE
     ; Scale the shared prefill budget by the fraction of slots not
     ; decoding. Always admit the first whole chunk, even at saturation.
@@ -491,9 +547,8 @@ slot_step:
 %endif
 %ifdef Q4_BUDGET
     ; Zero budget lets all decodes run and parks the cursor on the
-    ; first prefill. That slot gets the full budget on the next STEP.
+    ; first prefill. Keep its turn until it runs or is cancelled.
     cmp dword [slot_owed],0
-    mov dword [slot_owed],0
     jne .normal
     cmp eax,2
     jb .normal
@@ -630,6 +685,13 @@ slot_step:
     call slot_complete
     inc dword [slot_prefills]
     mov edi,[slot_current]
+%ifdef Q4_BUDGET
+    lea ecx,[rdi+1]
+    cmp [slot_owed],ecx
+    jne .not_owed
+    mov dword [slot_owed],0
+.not_owed:
+%endif
     mov rax,[position]
     cmp eax,[slot_prompt+rdi*4]
     jb .next

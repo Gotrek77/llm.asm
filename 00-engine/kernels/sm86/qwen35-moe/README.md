@@ -487,7 +487,8 @@ one-step deferral below still takes priority.
 
 Add `-DQ4_BUDGET` to `-DQ4_MIXED` to let **all** planned decode rows
 advance once before the first pending non-final prefill chunk. The next
-STEP must run that entire chunk before any further deferral. Cancelling
+STEP that grants this slot must run that entire chunk before any further
+deferral. A masked-out slot keeps its turn while peers run. Cancelling
 the deferred request clears its turn; cancelling a peer does not. Final
 chunks at the front and prefill-only steps use the normal budget.
 This can bring forward the next token on an active stream at the cost
@@ -577,6 +578,17 @@ Only BEGIN ACK has a payload: u32 prompt tokens, zero for any rejected
 BEGIN (including context overflow). Other invalid commands send an empty
 ERROR with the requested slot as ID before ACK.
 The parent waits for ACK before issuing another command.
+
+### Backpressure on individual slots
+
+A trusted parent can pause a slow reader without canceling its request.
+Instead of STEP, write four little-endian u32s: `5, 0, 4, ready_mask`.
+Only the slots with a set bit can prefill or decode in this round. The
+reply ends with the usual live mask, including the paused requests. An
+empty mask advances nothing. Bits outside the configured width reject
+the command. An ordinary STEP resumes all requests. This works with
+both slot protocols. Pausing retains the slot and its KV reservation;
+cancel a disconnected reader to return that capacity.
 
 ### Batch the Qwen4 output head on SM86 and SM89
 

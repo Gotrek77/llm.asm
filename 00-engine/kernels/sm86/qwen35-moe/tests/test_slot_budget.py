@@ -55,4 +55,30 @@ with tempfile.TemporaryFile() as log:
         assert cmd(2)[0] == {0: 88, 1: 89, **active}
     log.seek(0)
     assert log.read() == struct.pack("<6I", 1, 1, 512, 512, 1, 1)
+# A grant for the decoder alone must not spend a parked prompt's turn.
+for peer in (0, 1):
+    live = 1 - peer
+    with tempfile.TemporaryFile() as log:
+        with stream(sys.argv[1:], 16, log) as (cmd, _):
+            cmd(1, live, b"A")
+            assert cmd(2)[0] == {live: 65}
+            cmd(1, peer, b"B" * 513)
+            for mask in (3, 1 << live, 3, 1 << live):
+                assert cmd(5, 0, struct.pack("<I", mask)) == ({live: 65}, 3)
+            assert cmd(5, 0, struct.pack("<I", 3))[0] == {live: 65, peer: 66}
+        log.seek(0)
+        assert log.read() == struct.pack("<3I", 1, 512, 1)
+
+# Another prompt may advance the cursor, but cannot take the owed turn.
+with tempfile.TemporaryFile() as log:
+    with stream(sys.argv[1:], 16, log, slots=4) as (cmd, _):
+        cmd(1, 2, b"A")
+        assert cmd(2)[0] == {2: 65}
+        cmd(1, 0, b"B" * 513)
+        cmd(1, 1, b"C" * 513)
+        for mask in (7, 6, 7):
+            assert cmd(5, 0, struct.pack("<I", mask)) == ({2: 65}, 7)
+        assert cmd(2)[0] == {0: 66, 1: 67, 2: 65}
+    log.seek(0)
+    assert log.read() == struct.pack("<5I", 1, 512, 512, 1, 1)
 print("All decodes advance, one deferral per chunk, cancellation and reuse passed")
