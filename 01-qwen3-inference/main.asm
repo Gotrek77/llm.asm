@@ -896,12 +896,20 @@ run_tokens:
     lea     rax, [r13 + 2]
     cmp     rax, [rbp + CTX_MAX_SEQ]
     jae     .save_chat_pos
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_IM_END]
+%else
     mov     edi, TOK_IM_END
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
     inc     r13
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_NL]
+%else
     mov     edi, TOK_NL
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
@@ -1103,12 +1111,20 @@ pick_next_token:
     vucomiss xmm0, xmm1
     ja      .sample
     mov     rdi, [rax + CTX_BUF_LOGITS]
+%ifdef QWEN35
+    mov     rsi, [rax + CTX_SAMPLE_N]
+%else
     mov     rsi, [rax + CTX_VOCAB_SIZE]
+%endif
     jmp     argmax_f32
 .sample:
     mov     rdi, [rax + CTX_BUF_LOGITS]
     mov     rsi, [rax + CTX_BUF_PROBS]
+%ifdef QWEN35
+    mov     rdx, [rax + CTX_SAMPLE_N]
+%else
     mov     rdx, [rax + CTX_VOCAB_SIZE]
+%endif
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
     xor     r9, r9                      ; top_k disabled
@@ -1218,6 +1234,10 @@ msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
 msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
 %endif
 msg_usage:
+%ifdef QWEN35
+    db "asm-llm-qwen35 (pure x86-64 AVX2/FMA/F16C Qwen3.5, zero libc)", 10
+    db "Usage: asm-llm-qwen35 -m <model.asmbin> [options]", 10
+%else
 %if AVX1
 %if FAST_Q8
     db "asm-llm (pure x86-64 AVX1 Qwen3 Q8_0/Q4_0, zero libc)", 10
@@ -1230,6 +1250,7 @@ msg_usage:
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
 %endif
     db "Usage: asm-llm -m <model.asmbin> [options]", 10
+%endif
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
@@ -1246,7 +1267,9 @@ msg_usage:
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
+%ifndef QWEN35
     db "  --no-batch           Prefill token by token (default: batches of 32)", 10
+%endif
     db "  -h, --help           Show this help", 10, 0
 
 section .bss

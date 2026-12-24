@@ -487,6 +487,12 @@ jobs:
           python3 scripts/test_sampling_cdf.py
           make test-q4
           make test-q8r
+      - name: Test Phase 1 Ternary Bonsai kernels, GGUF import and inference
+        run: |
+          make inference-qwen35 build/test_ternary
+          python3 scripts/ternary_kernel_test.py build/test_ternary
+          python3 scripts/test_ternary_bonsai_import.py
+          python3 scripts/test_ternary_bonsai_runtime.py build/asm-llm-qwen35 --legacy-engine build/asm-llm
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common

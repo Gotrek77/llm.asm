@@ -88,8 +88,8 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
-; Offset 112 (v1/v2/v4): u64 offset of an untied lm_head [vocab, dim], same row
-; layout as the embedding (Q8_0 or Q1_0); 0 when the LM head is tied to embed_tokens
+; Offset 112 (all versions): u64 offset of an untied lm_head [vocab, dim], same row
+; layout as the embedding (Q8_0, Q1_0 or Q2_0); 0 when the LM head is tied to embed_tokens
 ; (HDR_FLAG_TIED_EMB). Offset 120 is HDR_Q4_MASK (.asmbin v4); v3 is
 ; reserved for Qwen3.5.
 %define HDR_OFF_LM_HEAD     112
@@ -116,9 +116,9 @@
 
 %ifdef QWEN35
 %define ASMBIN_V3_HEADER_BYTES 256
-; 112..127 reserved. v3 extension:
+; 120..127 reserved. v3 extension:
 %define HDR_OFF_LAYER_TABLE 128         ; u64 file offset of the per-layer descriptor table
-%define HDR_LAYER_TYPE_MASK 136         ; u64 bit l = 1 -> layer l is not type 0 (info only)
+%define HDR_LAYER_TYPE_MASK 136         ; u64 bit l = 1 -> layer l is not type 0 (checked for ternary)
 %define HDR_N_LIN_K_HEADS   144         ; u32 linear-attention dims (0 for pure full-attn models)
 %define HDR_N_LIN_V_HEADS   148
 %define HDR_LIN_K_DIM       152
@@ -129,6 +129,7 @@
 %define HDR_FLAG2_ATTN_OUT_GATE 1       ; full-attn q_proj also carries a sigmoid output gate
 %define HDR_FLAG2_NORMS_1PW_BAKED 2     ; exporter already stored (1+w) for zero-centered norms
 %define HDR_FLAG2_EXT_QUANT 4           ; DESC_QTYPES gives the weight type of slots 2..5 (else it is 0)
+%define HDR_FLAG2_TERNARY   8           ; Q2_0 + signed Hadamard, no EXT_QUANT
 ; 172 reserved. Chat-template token ids / sampling limit (all 0 for Qwen3 files -> asm falls back to TOK_* below):
 %define HDR_TOK_ENDOFTEXT   176
 %define HDR_TOK_IM_START    180
@@ -140,7 +141,8 @@
 %define HDR_TOK_NL          204
 %define HDR_TOK_NL2         208
 %define HDR_ARGMAX_LIMIT    212         ; valid token ids are < this (0 -> vocab_size)
-; 216..255 reserved (zero)
+%define HDR_OFF_SIGNS       216         ; ternary only: u64 file offset, int8[dim | q_dim | hidden_dim]
+; 224..255 reserved (zero)
 %endif
 
 %ifdef QWEN35
@@ -312,7 +314,15 @@
 %define CTX_KV_V_OFF        608         ; uint64: offset of the V half from a block's K
 %define CTX_KV_BLOCK_BYTES  616         ; uint64: total bytes per block (K half + V half)
 %define CTX_KEY_DIM         624         ; Hk*Dk: q and k region size in the DeltaNet projection
+%ifdef TERNARY_Q2
+%define CTX_SIGNS_DIM       632
+%define CTX_SIGNS_Q         640
+%define CTX_SIGNS_HIDDEN    648
+%define CTX_BUF_Q2_ROT      656
+%define CTX_SIZE            672
+%else
 %define CTX_SIZE            640
+%endif
 %else
 ; Q4_0 / Q4_K (v4): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4, 0 for Q8_0
 %define CTX_Q4_LAYERS       384         ; uint32: Q4C_* mask of the Q4 projection groups

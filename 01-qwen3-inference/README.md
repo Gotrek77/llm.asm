@@ -96,6 +96,24 @@ Q1_0 needs the default Phase 1 Linux build with AVX2, FMA, F16C and `FAST_Q8=1`.
 
 The Q1_0 dot product follows the AVX2 Q8_0 accumulation order: it sums each 32-value dot product in integers before scaling and adding it. `python3 scripts/test_q1.py --base-bin /path/to/main/build/asm-llm` checks packed logits and greedy tokens against an equivalent Q8_0 model on a separate build of `main`.
 
+## Run Ternary Bonsai 2.5 27B
+
+Use the [Prism Q2_0 GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/tree/28a7093cc25bc151cc2b284c5570f12ce343fdcf)
+with explicit signed Hadamard metadata. From the repository root on Linux x86-64
+with AVX2, FMA and F16C:
+
+```bash
+make inference-qwen35
+python3 scripts/export_gguf_ternary_bonsai.py --gguf models/Ternary-Bonsai-2.5-27B-Q2_0.gguf \
+  --out models/bonsai-27b.asmbin --max-seq-len 128
+build/asm-llm-qwen35 -m models/bonsai-27b.asmbin --tokens 9419 -c 128 -n 1 -t 1 --print-tokens
+```
+
+The separate executable reads [v3](../scripts/ASMBIN_V3.md) Q8_0, mixed Q4_0
+(with FAST_Q8=1) and TERNARY files. The Q2_0 matrix kernel runs on one thread.
+This path supports the text decoder at short context. For comparisons use raw
+token IDs; the engine does not execute the GGUF chat template.
+
 ## Step-by-Step Guide
 
 ### 1. Download `Qwen/Qwen3-0.6B`

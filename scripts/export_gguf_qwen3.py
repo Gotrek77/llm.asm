@@ -226,15 +226,20 @@ def qwen3_tokenizer(gguf):
             if tid not in EOS_IDS:
                 raise ExportError(f"{key}: unsupported stop token ID {tid}; expected one of {EOS_IDS}")
 
+    return gguf_bpe_blob(gguf, REQUIRED_TOKENS, min(EOS_IDS))
+
+
+def gguf_bpe_blob(gguf, required_tokens, first_special):
+    prefix = "tokenizer.ggml."
     pieces = gguf.field(prefix + "tokens", list)
     types = gguf.field(prefix + "token_type", list)
     merges = gguf.field(prefix + "merges", list)
     if len(pieces) != len(types) or not all(isinstance(m, str) for m in merges):
-        raise ExportError("invalid Qwen3 tokenizer token types or merge strings")
-    for tid, piece in REQUIRED_TOKENS.items():
-        kind = (1,) if tid < 151643 else (3, 4)
-        if pieces[tid] != piece or types[tid] not in kind:
-            raise ExportError(f"Qwen3 tokenizer: expected {piece!r} at ID {tid}")
+        raise ExportError("invalid tokenizer token types or merge strings")
+    for tid, piece in required_tokens.items():
+        kind = (1,) if tid < first_special else (3, 4)
+        if tid >= len(pieces) or pieces[tid] != piece or types[tid] not in kind:
+            raise ExportError(f"tokenizer: expected {piece!r} at ID {tid}")
 
     vocab, raw = {}, []
     u2b = {v: k for k, v in bytes_to_unicode().items()}
@@ -394,7 +399,7 @@ def validate_tensors(gguf, plan):
         if info.ggml_type != dtype:
             name = matrix.name if matrix else "F32"
             raise ExportError(f"{spec.name}: expected GGML {name} ({dtype}), got type {info.ggml_type}")
-        size = matrix.row_bytes(spec.dims[0]) * spec.dims[1] if matrix else 4 * spec.dims[0]
+        size = matrix.row_bytes(spec.dims[0]) * spec.dims[1] if matrix else 4 * math.prod(spec.dims)
         end = info.offset + size
         if gguf.data_start + end > gguf.size:
             raise ExportError(f"{spec.name}: payload extends past end of GGUF")
@@ -407,13 +412,23 @@ def validate_tensors(gguf, plan):
         previous_end = end
 
 
+def read_weights(gguf, spec, size):
+    data = gguf.read(size)
+    if spec.matrix is None:
+        if not np.isfinite(np.frombuffer(data, dtype="<f4")).all():
+            raise ExportError(f"{spec.name}: non-finite F32 weight")
+    else:
+        # All supported blocks start with a little-endian FP16 scale.
+        scales = np.frombuffer(data, dtype="<u2")[::spec.matrix.block_bytes // 2]
+        if np.any((scales & 0x7C00) == 0x7C00):
+            raise ExportError(f"{spec.name}: non-finite {spec.matrix.name} scale")
+    return data
+
+
 def write_tensor(out, gguf, spec):
     gguf.file.seek(gguf.data_start + gguf.tensors[spec.name].offset)
     if spec.matrix is None:
-        data = gguf.read(4 * spec.dims[0])
-        if not np.isfinite(np.frombuffer(data, dtype="<f4")).all():
-            raise ExportError(f"{spec.name}: non-finite F32 weight")
-        out.write(data)
+        out.write(read_weights(gguf, spec, 4 * math.prod(spec.dims)))
         return
     cols, rows = spec.dims
     layout = spec.matrix
@@ -421,12 +436,7 @@ def write_tensor(out, gguf, spec):
     chunk_rows = max(1, READ_CHUNK // stride)
     for start in range(0, rows, chunk_rows):
         n = min(rows - start, chunk_rows)
-        data = gguf.read(n * stride)
-        # All supported wire blocks start with a little-endian FP16
-        # scale. A set exponent field (0x7c00) represents infinity or NaN.
-        scales = np.frombuffer(data, dtype="<u2")[::layout.block_bytes // 2]
-        if np.any((scales & 0x7C00) == 0x7C00):
-            raise ExportError(f"{spec.name}: non-finite {layout.name} scale")
+        data = read_weights(gguf, spec, n * stride)
         out.write(layout.pack_rows(data, n, cols) if layout.pack_rows else data)
 
 

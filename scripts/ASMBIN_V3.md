@@ -32,7 +32,7 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 88 | u64 | layer_stride | 0 (layers are NOT uniform; use the table) |
 | 96 | u64 | off_final_norm | 2015737984 |
 | 104 | u64 | file_size | 2015746176 |
-| 112 | u64 | off_lm_head | 0 (tied; untied: Q8_0 [vocab][dim], 64-byte aligned) |
+| 112 | u64 | off_lm_head | 0 (tied; untied: same layout as embedding, 64-byte aligned) |
 | 120..127 | | reserved | 0 |
 | 128 | u64 | off_layer_table | 256 |
 | 136 | u64 | layer_type_mask | 0x777777 (bit l = 1 -> layer l is type 1/DeltaNet; i.e. full attn at 3,7,11,15,19,23) |
@@ -54,7 +54,8 @@ All integers are little endian. Every tensor and section start is 64-byte aligne
 | 204 | u32 | tok_nl | 198 (`\n`) |
 | 208 | u32 | tok_nl2 | 271 (`\n\n`) |
 | 212 | u32 | argmax_limit | 248077 (valid token ids are < this; rows 248077..248319 are junk, never argmax/sample them) |
-| 216..255 | | reserved | 0 |
+| 216 | u64 | off_signs (TERNARY only) | 0 |
+| 224..255 | | reserved | 0 |
 
 All `tok_*`/`argmax_limit` fields are 0 for Qwen3 files: the kernel then uses its built-in Qwen3 ids and vocab_size.
 A reader of the format should treat `argmax_limit` as the number of sampleable ids.
@@ -62,7 +63,7 @@ A reader of the format should treat `argmax_limit` as the number of sampleable i
 ## Descriptor table (at off_layer_table = 256, 24 x 136 B)
 
 Entry l: `u32 type; u32 qtypes; u64 slot[16]` (slot value = absolute file offset, 0 = unused). Slot i at entry + 8 + 8*i.
-`qtypes` is 0 (all Q8_0) unless flags2 has EXT_QUANT (see "Q4_0 slots" below).
+`qtypes` is 0 (all Q8_0, or all Q2_0 for TERNARY) unless flags2 has EXT_QUANT (see "Q4_0 slots" below).
 Types: **0 = full attention** (same type id as in v1/v2; the gate / partial rope behaviour is selected by header flags2 / rot_dim),
 **1 = Gated DeltaNet**.
 
@@ -110,7 +111,32 @@ Q4_0 row (same layout as the Qwen3 `.asmbin` v4 Q4_0 rows): `K/2` bytes of 4-bit
 row stride `K/2 + K/16`. Codes come in 64-weight groups of 32 bytes: byte j of group g holds weight 64g+j in its low
 nibble and weight 64g+32+j in its high nibble; w = (code - 8) * d.
 
-## Section order in the file
+## Ternary Bonsai 2.5 (flags2 TERNARY = 8)
+
+Only the Linux `inference-qwen35` target accepts this extension. It requires
+`flags = 6` (untied, QK norm, FP16 scales), `flags2 = 11` (gated attention,
+baked norms, TERNARY) and zero descriptor `qtypes`. The EXT_QUANT codes above
+do not apply. The head offset stays at 112. Readers without TERNARY reject
+the unknown flags2 bit. The exporter writes the sign table after the tokenizer
+and the head after the final norm. All sections are 64-byte aligned.
+
+Embedding, slots 2..5 and the head use GGML Q2_0 (type 42). Each block holds
+an FP16 scale and 16 bytes with four consecutive 2-bit codes per byte, low
+bits first. Weight = (code - 1) * scale, including code 3. Row size = 18*K/64.
+Widths dim, q_dim (= n_heads * head_dim) and hidden_dim are multiples of 1024;
+Hv * 128 equals q_dim. At most 64 layers; each descriptor type must agree
+with its bit in layer_type_mask.
+
+The offset at 216 points to three consecutive int8 sign vectors (+1 or -1)
+of lengths dim, q_dim and hidden_dim. Use dim for the embedding, slots 2 and
+4 and the head; q_dim for slot 3; hidden_dim for slot 5. Let H be the Sylvester
+Hadamard matrix divided by 32 on each independent 1024-element block and D
+the diagonal of signs. Restore an embedding as D H x. Feed H D x to each
+packed projection. FP32 DeltaNet projections take the unrotated input.
+For Prism's grouped output weights, value head h uses key h % Hk. Reorder
+gated heads from (tile, key) to (key, tile) before transforming slot 3's input.
+
+## Section order in the file (Q8_0 example)
 
 1. Header 0..255; descriptor table 256..(256+3264); tokenizer blob (off_tokenizer, internal layout unchanged: 64 B sub-header `u64 off_byte_to_tok, off_tok_offsets, off_tok_bytes, off_merge_ht`, then `u32 byte_to_tok[256]`, `u32 tok_offsets[vocab+1]`, token bytes, 2^19 x 16 B merge entries `{u64 key=(id_a<<32)|id_b, u32 merged_id, u32 rank}`, Fibonacci hash `(key*0x9E3779B97F4A7C15)>>45`, linear probe, empty rank 0xFFFFFFFF).
 2. Embedding Q8 `[248320][2048]` (tied lm_head), 540,344,320 bytes = 248320 x 2176.
