@@ -22,6 +22,18 @@ default rel
 %endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
+%ifdef Q4_RADIX
+%ifndef Q4_MIXED
+%error Q4_RADIX requires Q4_MIXED
+%endif
+%ifndef Q4_BLOCKS
+%error Q4_RADIX requires Q4_BLOCKS
+%endif
+%ifdef Q4_SLOT_ASYNC
+; A tail copy can publish a fence between two queued decode rows.
+%fatal "Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC"
+%endif
+%endif
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy,g_gpu
 %ifdef SASS_SM120
 extern gpu_qmd_to_v5

@@ -108,6 +108,25 @@ test-kv-blocks: test-slots
 	ld -static -nostdlib -z noexecstack -e oom_start -o $(BUILD)/slot-oom $(BUILD)/slot-oom.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_oom.py $(BUILD)/slot-oom
 
+.PHONY: test-slot-radix
+test-decode-checks: test-slot-radix
+test-slot-radix: test-slots
+	@if $(ASM) -DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_SLOT_ASYNC -o $(BUILD)/radix-async.o main.asm 2>$(BUILD)/radix-async.err; then \
+	    echo "unexpectedly accepted Q4_RADIX with Q4_SLOT_ASYNC"; exit 1; \
+	fi
+	grep -q 'Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC' $(BUILD)/radix-async.err
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/cold.o tests/slot_radix.asm
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -o $(BUILD)/warm.o tests/slot_radix.asm
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DNO_SNAPSHOT -o $(BUILD)/none.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/cold $(BUILD)/cold.o $(SLOT_OBJS)
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/warm $(BUILD)/warm.o $(SLOT_OBJS)
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/none $(BUILD)/none.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DFULL_CHUNK -DQ4_POOL_BLOCKS=3 -o $(BUILD)/tight.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/tight $(BUILD)/tight.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DFULL_CHUNK -DQ4_POOL_BLOCKS=9 -o $(BUILD)/indexed.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/indexed $(BUILD)/indexed.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py $(BUILD)/cold $(BUILD)/warm $(BUILD)/none $(BUILD)/tight $(BUILD)/indexed
+
 .PHONY: test-slot-replay
 test-slot-replay: test-slots
 	nasm -Werror -f elf64 -DTRACE_TURNS -I../../../runtime/http-server/ -o $(BUILD)/slot-base.o tests/slot_http.asm

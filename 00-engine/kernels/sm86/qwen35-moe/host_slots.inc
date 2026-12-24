@@ -321,7 +321,11 @@ slot_begin:
     ; the live bit or replacing a replay entry, outside any queued chain.
     lea rdi,[rcx-1]
     push r8
+%ifdef Q4_RADIX
+    call radix_admit
+%else
     call kv_try_cover
+%endif
     pop r8
     jc slot_reject
     mov rdx,[processed]
@@ -561,7 +565,11 @@ slot_step:
     lea rsi,[rsi+rcx*4+slot_ids]
     mov [slot_idptr],rsi
     mov edx,[rax+work.count]
+%ifdef Q4_RADIX
+    call radix_prefill
+%else
     call forward
+%endif
     call slot_complete
     inc dword [slot_prefills]
     mov edi,[slot_current]

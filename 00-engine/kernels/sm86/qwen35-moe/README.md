@@ -581,8 +581,8 @@ striped, flash and SIMT attention also follow the tables. Indexed models
 reject requests needing 2,052 or more KV rows before admission: sparse
 QSA requires contiguous planes.
 
-A finished or canceled request returns its blocks to the pool after the
-last fence. Live requests never share blocks.
+After the last fence a finished or canceled request drops its references.
+The last reference releases the block. Only `Q4_RADIX` shares blocks.
 
 Before reporting ready, the slot server allocates
 `slots * ceil(max_seq / 256)` blocks. Set e.g. `-DQ4_POOL_BLOCKS=64` to
@@ -616,3 +616,51 @@ pp512 crosses the boundary without switching attention algorithms.
 Run `make test-block-attention` for a bitwise comparison of the contiguous
 and paged kernels on shuffled physical pages. It covers FP16 and FP32
 prefill and vector and striped decode without a GPU.
+
+### PagedAttention and the slot radix cache
+
+Add `-DQ4_RADIX` to `-DQ4_MIXED -DQ4_BLOCKS` for SM86/89 slot streams.
+The build rejects `Q4_SLOT_ASYNC`: a copy-on-write operation between
+queued rows can signal a fence before the corresponding decode completes.
+Add `-DQ4_HTTP` for slot HTTP. BEGIN checks the same worst-case capacity
+as above, but takes credits only. Prefill and decode map physical blocks
+as they reach them. The pool still reserves VRAM at startup. Set
+`Q4_POOL_BLOCKS` to limit it. An expected cache hit cannot pay for admission.
+Once two live slots share a full block, the duplicate credit becomes
+available to later requests. Each writable tail keeps its own credit.
+
+Each radix edge matches one complete prefill chunk under its parent,
+including the exact token IDs and count. A shorter last chunk cannot
+match the start of a longer one. A hit attaches the cached K/V blocks
+and restores DeltaNet convolution and recurrent state, PLE history,
+both previous IDs and the last residual. The engine still runs the head
+and commits the same scheduler row. Before appending to a shared partial
+block, it copies the block into a private mapping. Decode never publishes
+new edges.
+
+The cache holds up to `Q4_RADIX_NODES` checkpoints (default 4, range 1–256).
+Each needs `nlinear * (conv_bytes + ssm_bytes) + 40 * hc_dim` extra VRAM
+bytes before rounding. If allocation fails, the engine uses fewer nodes
+or runs cold. A path longer than the node budget runs its suffix cold.
+Node pressure evicts the least recently used leaf. Page pressure prefers
+the oldest leaf that frees a page immediately, falling back to ordinary
+leaf LRU if all leaves are pinned. Live slots retain their references.
+Eviction can also make a tail private without copying it. Cancellation
+returns unused credits and drops slot references. Cached prompts can
+outlive cancellation. Use one process per trust boundary.
+`--slot-trace` reports `Q4_RADIX map`, `hit`, `cow` and
+`evict` events on stderr.
+
+Compare greedy IDs and live masks on a GPU with the same weights and
+prefill settings. The test uses two slots and 192-token chunks.
+
+```sh
+flags="-DQ4_MIXED -DQ4_BLOCKS"
+make BUILD=build/cold SASS_DEFINES="$flags"
+make BUILD=build/paged SASS_DEFINES="$flags -DQ4_RADIX"
+python3 -B tests/test_slot_radix.py gpu build/cold/qwen35 build/paged/qwen35 \
+  -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16
+```
+
+Run `make test-slot-radix` on Linux x86-64 to exercise the real scheduler and page
+tables with a CPU copy backend, six physical blocks and a no-snapshot fallback.

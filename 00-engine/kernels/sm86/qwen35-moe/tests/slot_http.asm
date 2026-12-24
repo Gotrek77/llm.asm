@@ -95,15 +95,23 @@ _start:
     jmp .next
 .start:
     call slot_check_options
+%ifdef TEST_RADIX
+    call test_slot_zero
+%endif
     call build_decode_graph
     jmp slot_loop
 
 alloc_checked:
+%ifdef TEST_RADIX
+    cmp edi,3*4096
+    je test_table
+    cmp edi,36*4
+    je test_hist
+%endif
     mov eax,[slot_current]
     shl eax,8
     add eax,pools
     ret
-allocate_history:
 prefill_ids:
     ret
 build_decode_graph:
@@ -111,6 +119,9 @@ build_decode_graph:
     mov rax,[state_va]
     mov [rdi],rax
     mov dword [rdi+100],QMD_REL0_FLAGS_64B
+    ret
+%ifndef TEST_RADIX
+allocate_history:
     ret
 clear_state:
     mov qword [position],0
@@ -153,6 +164,8 @@ forward:
     ret
 decode_step_and_head:
     inc qword [position]
+%endif
+test_submit:
     mov rax,[state_va]
     mov [rax],edi
     mov dword [rax+12],-1
@@ -171,10 +184,13 @@ decode_step_and_head:
     cmp dword [slot_queued],0
     je .solo
     call slot_queue_decode
-    jmp greedy_head
+    jmp read_winner
 .solo:
     call submit_decode_and_wait
+%ifndef TEST_RADIX
 greedy_head:
+%endif
+read_winner:
     mov eax,35
     mov edi,delay
     xor esi,esi

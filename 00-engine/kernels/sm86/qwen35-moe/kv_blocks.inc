@@ -1,4 +1,4 @@
-; Physical blocks are leased to one live request at a time. Each spans
+; Physical blocks are exclusive unless shared by Q4_RADIX. Each spans
 ; 256 consecutive token rows in every attention layer, K followed by V.
 ; [state_ptrs] points at the slot's stable VRAM pointer table, not the data.
 %define KV_NBLOCKS 256               ; 65536 positions per slot
@@ -85,12 +85,20 @@ kv_reserve_pool:
     cmp rcx,r12
     jb .next
     pop r12
+%ifdef Q4_RADIX
+    jmp radix_init
+%else
     ret
+%endif
 %endif
 
 ; EDI = owner. Called only after the final graph fence. Revoke the
 ; logical range; a future admit replaces entries before they are read.
 kv_release:
+%ifdef Q4_RADIX
+    cmp byte [slots_on],0
+    jne radix_release
+%endif
     mov rcx,[kv_used+rdi*8]
     mov qword [kv_used+rdi*8],0
     shl edi,8
@@ -112,27 +120,34 @@ kv_release:
 ; the submission fence. Every plane has 256 u64 block addresses.
 kv_blocks_cover:
 %ifdef Q4_MIXED
-    ; Resident requests already own their full range from BEGIN.
     cmp byte [slots_on],0
+%ifdef Q4_RADIX
+    jne radix_cover
+%else
     jne .ready
+%endif
 %endif
     call kv_try_cover
     jc fail_gpu                    ; standalone inference
 .ready:
     ret
 
+%macro KV_CHECK_INDEXED 1
+    ; Indexed attention becomes sparse at 2052 rows. Neither sparse
+    ; kernel follows block tables. Reject before mutating any lease.
+    cmp byte [q4_has_indexer],0
+    je %%dense
+    cmp rdi,2052
+    jae %1
+%%dense:
+%endmacro
+
 ; CF on failure. A resident request cannot grow the pool during admission.
 kv_try_cover:
     push r12
     push r13
     push r14
-    ; Indexed attention becomes sparse at 2052 rows. Neither sparse
-    ; kernel follows block tables. Reject before mutating any lease.
-    cmp byte [q4_has_indexer],0
-    je .dense
-    cmp rdi,2052
-    jae .reject
-.dense:
+    KV_CHECK_INDEXED .reject
     lea r12,[rdi+255]
     shr r12,8
     cmp r12,KV_NBLOCKS
@@ -171,6 +186,13 @@ kv_try_cover:
     shl ecx,8
     add ecx,r14d
     mov [kv_owned+rcx*8],rax
+%ifdef Q4_RADIX
+    call .map
+    inc r14
+    jmp .grow
+; R13 = slot, R14 = logical block, RAX = physical VA.
+.map:
+%endif
     mov rdi,[kv_table+r13*8]
     lea rdi,[rdi+r14*8]
     mov rsi,[kv_plane]
@@ -189,8 +211,12 @@ kv_try_cover:
     inc ecx
     cmp rcx,[nlayer]
     jb .layer
+%ifdef Q4_RADIX
+    ret
+%else
     inc r14
     jmp .grow
+%endif
 .done:
     mov [kv_used+r13*8],r14
     clc
@@ -206,3 +232,7 @@ kv_try_cover:
     pop r13
     pop r12
     ret
+
+%ifdef Q4_RADIX
+%include "kv_radix.inc"
+%endif
