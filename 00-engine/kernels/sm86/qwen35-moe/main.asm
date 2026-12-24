@@ -20,6 +20,11 @@ default rel
 %error Q4_HTTP requires Q4_MIXED
 %endif
 %endif
+%ifdef Q4_SLOT_SAMPLE
+%ifndef Q4_MIXED
+%fatal "Q4_SLOT_SAMPLE requires Q4_MIXED"
+%endif
+%endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
 %ifdef Q4_RADIX
@@ -200,6 +205,9 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
 %ifdef Q4_MIXED
     db '  [--slot-stream [--slots N] [--slot-trace]]',10
+%ifdef Q4_SLOT_SAMPLE
+    db '  Slot sampling: --slot-stream --temp T --top-k 2 [--top-p 1] [--seed N]',10
+%endif
 %endif
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
@@ -539,9 +547,16 @@ _start:
     call sys_write_str
     jmp success
 .allocate:
+%ifdef Q4_SLOT_SAMPLE
+    cmp byte [slots_on],0
+    jne .graph                       ; seed each slot at admission
+%endif
     call init_sampling
 %ifdef RESIDENT_TOP2
     call init_resident_top2
+%endif
+%ifdef Q4_SLOT_SAMPLE
+.graph:
 %endif
     call graph_alloc
 %ifdef Q4_MIXED

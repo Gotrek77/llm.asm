@@ -440,7 +440,8 @@ make test-batch-head
 Build with `-DQ4_MIXED`. A trusted parent drives two private histories by
 default. On SM86/89 choose `--slots 2`, `4`, `8` or `16` at startup.
 SM120 and builds with `-DQ4_BATCH_HEAD` accept only two slots.
-Slot mode disables MTP and requires greedy decoding.
+Slot mode disables MTP and defaults to greedy decoding. For seeded
+top-2 draws on the token stream, see [Slot sampling](#slot-sampling).
 
 Choose the smallest width that can hold the active requests. Extra slots
 let a parent admit work while other requests decode, and cancel one
@@ -508,7 +509,7 @@ also checks K and V addresses as 16 slots grow in different orders.
 Write little-endian u32 triples (operation, zero-based slot, payload length).
 Use a slot below the configured count for every command, including STEP.
 BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) runs
-one scheduler round. CANCEL (3) releases one. Only BEGIN takes a payload.
+one scheduler round. CANCEL (3) releases one. Only BEGIN commands take a payload.
 Graph initialization caps max-seq at 65,536. Admission also checks the
 65,536-ID slot capacity and requires prompt plus generation to fit max-seq.
 A rejected command emits (0xfffffffe, requested slot) before the normal
@@ -524,6 +525,41 @@ Run `make test-slots` for the CPU fixture. For real weights run
 Insert `compare-prefill` before the engine path to compare each slot's
 token IDs alone and together, on fresh slots and after reuse. Use
 `--max-seq 4096` and the default 512-token prefill chunk.
+
+### Slot sampling
+
+Build with `-DQ4_MIXED -DQ4_SLOT_SAMPLE`. Start the worker with a positive
+temperature, `--top-k 2` and the default `--top-p 1`. These settings and the
+repeat penalty apply to every request. Other sampled distributions and
+sampling on `--slot-http` are rejected.
+
+```sh
+make BUILD=build/slot-sample SASS_DEFINES="-DQ4_MIXED -DQ4_SLOT_SAMPLE"
+build/slot-sample/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 \
+  --no-think --kv-fp16 --max-seq 1024 --slot-stream --slots 2 -n 16 \
+  --temp 0.8 --top-k 2 --seed 42 --repeat-penalty 1.1
+```
+
+BEGIN (1) starts each request at the CLI seed, or draws a fresh seed with
+`getrandom` if you omit `--seed`. To override the seed for one request, send
+BEGIN_SEEDED (4). Its payload is a little-endian u32 seed followed by the
+nonempty prompt. Count the four seed bytes in the payload length:
+
+```python
+prompt = b"List five flowers."
+frame = struct.pack("<IIII", 4, slot, 4 + len(prompt), seed) + prompt
+```
+
+Replies use the same token and mask pairs. The host sampler draws once
+after the final prompt chunk and once per decode. Each request has its own
+RNG and repeat window over the last 64 committed IDs, including prompt IDs.
+Cancel and reuse restart both, even on a prompt replay hit.
+
+Sampled rows run one at a time because they share the logits buffer.
+`--temp 0` keeps the greedy path and rejects operation 4.
+Run `make test-slot-sampling` for the CPU fixture and CLI checks.
+
+### Slot HTTP
 
 Add `-DQ4_HTTP` to enable a piece stream with per-request limits for
 a local serving process. No HTTP server is required to use the protocol.

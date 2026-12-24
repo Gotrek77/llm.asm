@@ -127,6 +127,16 @@ test-slot-radix: test-slots
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/indexed $(BUILD)/indexed.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_radix.py $(BUILD)/cold $(BUILD)/warm $(BUILD)/none $(BUILD)/tight $(BUILD)/indexed
 
+.PHONY: test-slot-sampling
+test-decode-checks: test-slot-sampling
+test-slot-sampling:
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) BUILD=$(BUILD)/sampling SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_SAMPLE -DSERVE_REPLAY" $(BUILD)/sampling/qwen35 $(BUILD)/sampling/slot-sampler
+	python3 -B tests/test_slot_sampling.py $(BUILD)/sampling/slot-sampler $(BUILD)/sampling/qwen35
+
+$(BUILD)/slot-sampler: tests/slot_http.asm host_slots.inc host_sampling.asm $(BUILD)/scheduler.o $(BUILD)/syscalls.o $(BUILD)/math.o
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -o $@ $@.o $(filter %.o,$^)
+
 .PHONY: test-slot-replay
 test-slot-replay: test-slots
 	nasm -Werror -f elf64 -DTRACE_TURNS -I../../../runtime/http-server/ -o $(BUILD)/slot-base.o tests/slot_http.asm

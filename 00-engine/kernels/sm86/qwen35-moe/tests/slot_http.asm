@@ -14,6 +14,9 @@ extern sys_write_all, str_eq, parse_u64
 
 section .data
 wide_opt: db '--wide-context',0
+%ifdef Q4_SLOT_SAMPLE
+sample_opt: db '--sample',0
+%endif
 is_qwen4: db 1
 max_seq: dq 4096
 gen_count: dq 16
@@ -37,7 +40,9 @@ alignb 256
 pools: resb SLOT_MAX*256
 dec_long: resb 3
 dec_fwd_cnt: resq 2
+%ifndef Q4_SLOT_SAMPLE
 temperature: resd 1
+%endif
 ids_file: resq 1
 hc_dim: resq 1
 prompt_text: resq 1
@@ -63,6 +68,19 @@ _start:
     mov rdi,[rbx]
     test rdi,rdi
     jz .start
+%ifdef Q4_SLOT_SAMPLE
+    mov esi,sample_opt
+    call str_eq
+    test eax,eax
+    jz .wide
+    mov dword [temperature],__?float32?__(1.0)
+    mov dword [sample_k],2
+    mov dword [repeat_penalty],__?float32?__(2.0)
+    mov qword [rng_state],43
+    jmp .next
+.wide:
+    mov rdi,[rbx]
+%endif
     mov esi,wide_opt
     call str_eq
     test eax,eax
@@ -137,8 +155,14 @@ build_turn:
 %endif
     mov eax,[slot_req+8]
     mov [processed],rax
-    movzx eax,byte [input_line]
-    mov [text_ids],eax
+    mov ecx,eax
+    mov esi,input_line
+    mov edi,text_ids
+.byte:
+    movzx eax,byte [rsi]
+    stosd
+    inc rsi
+    loop .byte
     ret
 forward:
 %ifdef TRACE_CHUNKS
@@ -189,6 +213,11 @@ test_submit:
     call submit_decode_and_wait
 %ifndef TEST_RADIX
 greedy_head:
+%ifdef Q4_SLOT_SAMPLE
+    mov dword [scores+'A'*4],__?float32?__(4.0)
+    mov dword [scores+'B'*4],__?float32?__(4.0)
+    mov dword [scores+'C'*4],__?float32?__(3.0)
+%endif
 %endif
 read_winner:
     mov eax,35
@@ -298,3 +327,28 @@ success:
 exit:
     mov eax,60
     syscall
+
+%ifdef Q4_SLOT_SAMPLE
+extern exp_f64, parse_f32
+%include "host_sampling.asm"
+section .data
+vocab: dq 256
+logits: dq scores
+stage: dq 0
+newline: db 10,0
+section .bss
+first_id: resd 1
+scores: resd 256
+section .text
+decode_step_and_head.capacity equ fail_gpu
+next_option equ fail_gpu
+sys_print_u64 equ fail_gpu
+sys_write_str equ fail_gpu
+gpu_alloc:
+    mov eax,sample_logit_buf
+    ret
+gpu_dma_copy:
+    mov rcx,rdx
+    rep movsb
+    ret
+%endif
