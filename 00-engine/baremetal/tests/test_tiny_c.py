@@ -216,6 +216,52 @@ def test_arrays_pointers_strings():
     print("PASS 1D/2D arrays (incl. unsized local [] & nested 2D brace init), pointers, strlen/itoa/strcmp")
 
 
+def test_global_string_initializers():
+    cases = (
+        ('"ab"', [97, 98, 0]),
+        ('""', [0]),
+        ('"abc"', [97, 98, 99, 0]),
+        (r'"a\0b"', [97, 0, 98, 0]),
+        (r'"\0ab"', [0, 97, 98, 0]),
+        ('"a" "bc"', [97, 98, 99, 0]),
+        (r'"a\0" "bc"', [97, 0, 98, 99, 0]),
+        (r'"a\nb"', [97, 10, 98, 0]),
+    )
+    for literal, data in cases:
+        sizes = [None, len(data), len(data) + 5]
+        if len(data) > 1:
+            sizes.append(len(data) - 1)  # C permits omitting the final terminator.
+        for size in sizes:
+            count = len(data) if size is None else size
+            expected = (data + [0] * count)[:count]
+            checks = " || ".join(f"s[{i}] != {byte}" for i, byte in enumerate(expected))
+            code = f"""
+            int before = 17;
+            char s[{'' if size is None else size}] = {literal};
+            char after[] = "ok";
+            int main() {{
+                return sizeof(s) != {count} || {checks}
+                    || before != 17 || sizeof(after) != 3
+                    || after[0] != 'o' || after[1] != 'k' || after[2] != 0;
+            }}
+            """
+            rc, out, err = run_c(code)
+            assert rc == 0 and main_ret(out) == 0, (literal, size, rc, out, err)
+
+    code = """
+    char first[8] = "ab", second[] = "xyz", third[6] = "c";
+    int main() {
+        first[0] = 'z';
+        return sizeof(second) != 4 || first[3] != 0 || first[7] != 0
+            || first[0] != 'z' || second[0] != 'x' || second[3] != 0
+            || third[0] != 'c' || third[2] != 0 || third[5] != 0;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+    print("PASS global string initializers (32 layouts, size, padding, embedded NULs)")
+
+
 def test_partial_local_initializers():
     cases = [
         ("int a[3] = {1}", "a[2]", 0),
@@ -634,6 +680,7 @@ if __name__ == "__main__":
     test_control_flow_and_switch()
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
+    test_global_string_initializers()
     test_partial_local_initializers()
     test_nested_initializer_rows()
     test_sparse_global_initializer_rows()

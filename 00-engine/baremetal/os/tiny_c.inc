@@ -4662,22 +4662,16 @@ tc_parse_top:
     ; Global char array initialized from string literal
     mov r14,[tc_ival]                   ; str offset in data_buf
     mov r15,[tc_data_buf]
-    lea r8,[r15+r14]
-    ; Measure strlen + 1
-    xor ecx,ecx
-.gsl:
-    cmp byte [r8+rcx],0
-    je .gsl_end
-    inc ecx
-    jmp .gsl
-.gsl_end:
-    inc ecx                             ; include NUL
+    ; The lexer just appended this literal, including its final NUL.
+    ; Preserve its full length across tc_next and tc_alloc_static calls.
+    mov r13d,[tc_data_end]
+    sub r13d,r14d
     call tc_next
     cmp dword [rsp+8],0
     jne .g_str_fixed
     ; Unsized char s[] = "..." -> point directly at the string literal!
     mov ebx,r14d
-    mov r12d,ecx
+    mov r12d,r13d
     jmp .g_add_sym
 .g_str_fixed:
     mov r12d,[rsp+8]
@@ -4686,6 +4680,7 @@ tc_parse_top:
     call tc_alloc_static
     mov ebx,eax
     ; Copy min(ecx, r12d) bytes
+    mov ecx,r13d
     cmp ecx,r12d
     jbe .gsc_ok
     mov ecx,r12d
