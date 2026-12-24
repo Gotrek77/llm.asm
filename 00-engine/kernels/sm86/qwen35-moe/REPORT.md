@@ -6,7 +6,7 @@ Qwen3.5-35B-A3B processed a 512-token prompt at **5,609.52 tok/s** and a 128-tok
 
 ### Throughput
 
-All runs used physical GPU 1, an RTX 3090 at `0000:41:00.0`. The native column gives the mean and sample standard deviation of three independent release processes with default FP16 KV. The CUDA column gives the mean and standard deviation reported by three repeats of the pinned `llama-bench`. Both exclude loading and warm up before timing. Native prefill uses deterministic tokens drawn across the vocabulary and includes the output head and greedy choice. The programs use their own benchmark input generators.
+All runs used physical GPU 1, an RTX 3090 at `0000:41:00.0`. The native column gives the mean and sample standard deviation of three independent release processes with default FP16 KV. The CUDA column gives the mean and standard deviation reported by three repeats of the pinned `llama-bench`. Both exclude loading and warm-up before timing. Native prefill uses deterministic tokens drawn across the vocabulary and includes the output head and greedy choice. The programs use their own benchmark input generators.
 
 | Model | Workload | Wave 2 tok/s | Wave 3 tok/s | CUDA tok/s | Wave 3 vs CUDA |
 | --- | --- | ---: | ---: | ---: | ---: |
