@@ -64,6 +64,7 @@
 %define FERMI_CONTEXT_SHARE_A       0x00009067
 %define KEPLER_CHANNEL_GROUP_A      0x0000a06c
 %define TURING_USERMODE_A           0x0000c461
+%define HOPPER_USERMODE_A           0x0000c661  ; params: NvBool bBar1Mapping, NvBool bPriv
 %define AMPERE_CHANNEL_GPFIFO_A     0x0000c56f
 %define AMPERE_COMPUTE_B            0x0000c7c0
 %define ADA_COMPUTE_A               0x0000c9c0

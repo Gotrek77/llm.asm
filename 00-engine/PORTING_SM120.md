@@ -22,7 +22,8 @@ A build for one ISA refuses to run on the other. `nvrm.asm` is shared by every L
 |---|---|---|---|
 | Compute class | `0xC7C0` `AMPERE_COMPUTE_B` | **`0xCEC0` `BLACKWELL_COMPUTE_B`** (`0xCD97` is the 3D class; `0xCDC0` is GB10x) | `nvrm.asm`: `0xCEC0` only with `-DSASS_SM120`, else `0xC9C0`, `0xC7C0` |
 | Copy class | `0xC7B5` | **`0xCAB5` `BLACKWELL_DMA_COPY_B`** | `nvrm.asm` |
-| GPFIFO / usermode class | `0xC56F` / `0xC461` | unchanged (RM still accepts them on GB202) | - |
+| GPFIFO class | `0xC56F` | unchanged (RM still accepts it on GB202) | - |
+| Usermode class (doorbell) | `0xC461`, BAR0 | `0xC661`, mapped through BAR1 as RM and nvidia-push do from Hopper on | `nvrm.asm` |
 | QMD | v03_00, 256 B | **v05_00, 384 B** (every field moved; several shifted) | `gpu_qmd_to_v5` |
 | QMD `SASS_VERSION` | `0x86` | **`0xA4`** (RM `sm_version` `0xa04`) | `nvrm_consts.inc` |
 | Per-thread register reserve | 0 | **2** (see §3.3) | `gpu_qmd_to_v5` |

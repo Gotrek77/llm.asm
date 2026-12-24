@@ -62,7 +62,7 @@ default rel
 %define GPU_DEV_INST        76      ; u32
 %define GPU_ID              80      ; u32
 %define GPU_LAST_ERR        84      ; u32 (NVRM / UVM rmStatus)
-%define GPU_MMIO_PTR        88      ; u64 (BAR0 usermode CPU ptr; doorbell at +0x90)
+%define GPU_MMIO_PTR        88      ; u64 (usermode CPU ptr, BAR0, or BAR1 on SM120; doorbell at +0x90)
 %define GPU_GPFIFO_VA       96      ; u64 (3 MiB contiguous VRAM for rings+USERD)
 %define GPU_GPFIFO_HMEM     104     ; u32
 %define GPU_COMP_PUT        112     ; u64 (running put counter for compute GPFIFO)
@@ -1369,11 +1369,24 @@ gpu_init:
     jz      .err12
     mov     [rbx + GPU_HVIRTMEM], eax
 
+%ifdef SASS_SM120
+    ; Alloc HOPPER_USERMODE_A (0xc661) and map the doorbell through BAR1 (64KB).
+    ; The GPFIFO entries and GP_PUT go to VRAM through BAR1. With the BAR0 doorbell
+    ; a submit was sometimes missed while another process used the GPU. From Hopper
+    ; on RM rings through BAR1 as well, and where it can't it flushes BAR1 before
+    ; ringing BAR0 (kernel_fifo.c, kfifoUpdateUsermodeDoorbell).
+    lea     rdx, [rel g_tmp_params]
+    mov     word [rdx], 1               ; bBar1Mapping = 1, bPriv = 0
+    mov     ecx, 2
+    mov     edi, [rbx + GPU_HSUBDEV]
+    mov     esi, HOPPER_USERMODE_A
+%else
     ; Alloc TURING_USERMODE_A (0xc461) and map BAR0 doorbell (64KB)
     mov     edi, [rbx + GPU_HSUBDEV]
     mov     esi, TURING_USERMODE_A
     xor     edx, edx
     xor     ecx, ecx
+%endif
     mov     r8d, [rbx + GPU_HROOT]
     call    rm_alloc
     test    eax, eax
