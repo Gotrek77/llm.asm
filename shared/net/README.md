@@ -71,7 +71,7 @@ configuration. It has to be plugged in when the kernel boots (the USB code has n
 ## Security
 
 For a trusted LAN only. The stack authenticates nothing, and ARP is unauthenticated, as everywhere.
-Token logs (the conversation) cross the network readable. `tokxfer` takes replies only from the
+Token logs (the conversation) cross the network in clear text. `tokxfer` takes replies only from the
 configured host and port, which a forged source address defeats; `tools/tokhost.py` listens on 127.0.0.1
 unless given `--bind ADDR`, and refuses to listen on every interface without `--allow ADDR`.
 Every transfer carries a 24-bit id that the host echoes: a late reply to an earlier transfer (same key and
