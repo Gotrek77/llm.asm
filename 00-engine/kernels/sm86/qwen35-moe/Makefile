@@ -130,6 +130,10 @@ test-slot-radix: test-slots
 	nasm -Werror -f elf64 -DQ4_RADIX -DQ4_RADIX_HOT -I../../../runtime/http-server/ -o $(BUILD)/hot.o tests/slot_radix.asm
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/hot $(BUILD)/hot.o $(SLOT_OBJS)
 	python3 -B tests/test_radix_hot.py $(BUILD)/warm $(BUILD)/hot
+	$(MAKE) BUILD=$(BUILD)/async-radix-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX_ASYNC" $(BUILD)/async-radix-engine/main.o
+	nasm -Werror -f elf64 -DQ4_RADIX -DQ4_SLOT_ASYNC -I../../../runtime/http-server/ -o $(BUILD)/async-radix.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/async-radix $(BUILD)/async-radix.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py async $(BUILD)/cold $(BUILD)/async-radix
 
 .PHONY: test-slot-sampling
 test-decode-checks: test-slot-sampling

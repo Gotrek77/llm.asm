@@ -696,8 +696,11 @@ prefill and vector and striped decode without a GPU.
 ### PagedAttention and the slot radix cache
 
 Add `-DQ4_RADIX` to `-DQ4_MIXED -DQ4_BLOCKS` for SM86/89 slot streams.
-The build rejects `Q4_SLOT_ASYNC`: a copy-on-write operation between
-queued rows can signal a fence before the corresponding decode completes.
+For per-row completions, use `-DQ4_RADIX_ASYNC` **instead of** both
+`-DQ4_RADIX` and `-DQ4_SLOT_ASYNC`. The combined mode reserves completion
+values after the last copy-on-write in a chain. A copy between queued
+rows cannot satisfy a wait for a pending token. The original pair of
+flags remains a build error.
 Add `-DQ4_HTTP` for slot HTTP. BEGIN checks the same worst-case capacity
 as above, but takes credits only. Prefill and decode map physical blocks
 as they reach them. The pool still reserves VRAM at startup. Set
@@ -713,6 +716,15 @@ both previous IDs and the last residual. The engine still runs the head
 and commits the same scheduler row. Before appending to a shared partial
 block, it copies the block into a private mapping. Decode never publishes
 new edges.
+
+Check shared-tail copies, cancellation and refill without a GPU:
+
+```sh
+make -sj2 test-slot-radix
+nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_SLOT_ASYNC -o build/async-radix.o tests/slot_radix.asm
+ld -static -nostdlib -z noexecstack -o build/async-radix build/async-radix.o build/slot-scheduler.o build/syscalls.o
+python3 -B tests/test_slot_radix.py async build/cold build/async-radix
+```
 
 The cache holds up to `Q4_RADIX_NODES` checkpoints (default 4, range 1–256).
 Each needs `nlinear * (conv_bytes + ssm_bytes) + 40 * hc_dim` extra VRAM

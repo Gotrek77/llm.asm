@@ -71,7 +71,16 @@ emit_vram_copy:
     jnz fail_gpu
     mov ecx,edx
     rep movsd
+    ret
+
 flush_graph:
+%ifdef Q4_SLOT_ASYNC
+    ; A synchronous copy publishes its own completion on the same
+    ; semaphore, even when earlier decode rows are still being staged.
+    inc qword [sequence]
+    mov rax,[sequence]
+    mov [peer+0x2000],rax
+%endif
     ret
 
 test_table:

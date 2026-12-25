@@ -62,6 +62,20 @@ def compare(reference, paged, args, gpu=False, fallback=None):
           seen.count(b'evict'), 'evictions')
 
 
+def async_copies(reference, engine, args):
+    # Four requests share a partial page. Split all four tails, retire
+    # two nonadjacent slots and reuse one while its peers keep decoding.
+    prompt = b'shared' * 11
+    tx = b''.join(begin(i, prompt) for i in range(4)) + step * 3
+    tx += cancel(1) + cancel(3) + step + begin(3, prompt) + step * 4
+    cold, _ = exchange(reference, tx, args)
+    data, trace = exchange(engine, tx, args)
+    assert data == cold
+    assert events(trace).count(b'cow') == 5, events(trace)
+    assert set(parse(data)[-1][0]) == {0, 2, 3}
+    print('Async fences: four tail splits, cancellation and sparse refill passed')
+
+
 def pressure(engine, args):
     # Six pages. Cancel a six-page promise before its first STEP.
     six = begin(0, b'x' * 1521)
@@ -146,6 +160,11 @@ if __name__ == '__main__':
     if sys.argv[1] == 'gpu':
         compare(sys.argv[2], sys.argv[3], [*sys.argv[4:], '--slots', '2',
                 '--prefill-chunk', '192', '--max-seq', '1536'], gpu=True)
+    elif sys.argv[1] == 'async':
+        args = ['--slots', '4']
+        compare(sys.argv[2], sys.argv[3], args)
+        async_copies(sys.argv[2], sys.argv[3], args)
+        http(sys.argv[2], sys.argv[3])
     else:
         args = ['--slots', '4']
         compare(sys.argv[1], sys.argv[2], args, fallback=sys.argv[3])

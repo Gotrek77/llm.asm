@@ -928,7 +928,14 @@ slot_queue_decode:
     ; release enabled, with increasing payloads on the shared semaphore.
     mov rdi,[slot_roots+rcx*8]
     mov rsi,[sequence]
+%ifdef Q4_RADIX
+    ; Tail copies can complete on this semaphore between staged rows.
+    ; Only the last reservation is newer than every copy. Use it for
+    ; the first release and reserve the rest of the chain after it.
+    add [sequence],rcx
+%else
     sub rsi,rcx
+%endif
 .link:
     mov rdx,[slot_tails+rcx*8]
     mov rax,[slot_roots+rcx*8-8]

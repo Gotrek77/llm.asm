@@ -1,6 +1,14 @@
 bits 64
 default rel
 %define CHUNK 512
+%ifdef Q4_RADIX_ASYNC
+%define Q4_RADIX 1
+%define Q4_SLOT_ASYNC 1
+%elifdef Q4_RADIX
+%ifdef Q4_SLOT_ASYNC
+%fatal "Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC or replace both flags with Q4_RADIX_ASYNC"
+%endif
+%endif
 %ifdef Q4_SLOT_ASYNC
 %ifndef Q4_MIXED
 %fatal "Q4_SLOT_ASYNC requires Q4_MIXED"
@@ -33,10 +41,6 @@ default rel
 %endif
 %ifndef Q4_BLOCKS
 %error Q4_RADIX requires Q4_BLOCKS
-%endif
-%ifdef Q4_SLOT_ASYNC
-; A tail copy can publish a fence between two queued decode rows.
-%fatal "Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC"
 %endif
 %endif
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy,g_gpu
