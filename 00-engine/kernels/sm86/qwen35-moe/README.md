@@ -704,9 +704,23 @@ flags remains a build error.
 Add `-DQ4_HTTP` for slot HTTP. BEGIN checks the same worst-case capacity
 as above, but takes credits only. Prefill and decode map physical blocks
 as they reach them. The pool still reserves VRAM at startup. Set
-`Q4_POOL_BLOCKS` to limit it. An expected cache hit cannot pay for admission.
+`Q4_POOL_BLOCKS` to limit it. By default, an expected cache hit cannot pay for admission.
 Once two live slots share a full block, the duplicate credit becomes
 available to later requests. Each writable tail keeps its own credit.
+
+Add `-DQ4_RADIX_CREDIT` to retry a shortfall at BEGIN. The engine walks
+exact cached chunks from the root until it can cover the shortfall.
+Each chunk must end on a 256-token boundary and every block must still
+belong to a live slot. Use `--prefill-chunk 256` or `512`. An incomplete
+block or a cache entry alone cannot supply credit. For example, two
+300-token prompts with the same first 256 IDs and an eight-token limit
+fit in three blocks once the first slot finishes its first 256-token STEP.
+
+BEGIN attaches those blocks immediately and pins the checkpoint path
+until the slot consumes the last attached chunk or cancels. This can
+leave fewer nodes for other prompts. Each STEP still restores one
+checkpoint per matching row. `--slot-trace` reports `Q4_RADIX credit`
+once per admission that needed shared blocks.
 
 Each radix edge matches one complete prefill chunk under its parent,
 including the exact token IDs and count. A shorter last chunk cannot

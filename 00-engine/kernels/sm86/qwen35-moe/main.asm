@@ -35,6 +35,11 @@ default rel
 %endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
+%ifdef Q4_RADIX_CREDIT
+%ifndef Q4_RADIX
+%error Q4_RADIX_CREDIT requires Q4_RADIX
+%endif
+%endif
 %ifdef Q4_RADIX
 %ifndef Q4_MIXED
 %error Q4_RADIX requires Q4_MIXED

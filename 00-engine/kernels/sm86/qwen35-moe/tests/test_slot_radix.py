@@ -131,6 +131,51 @@ def pinned(engine, args):
     print('Page pressure evicted only the reclaimable leaf; live A replayed')
 
 
+def credit(reference, tight, indexed, args):
+    rejected = 0xfffffffe
+    root = b'a' * 256
+    first = begin(0, root + b'left')
+    second = begin(1, root + b'right')
+    other = begin(2, b'x')
+    tx = first + second + step + begin(1, root[:-1] + b'Xright')
+    tx += begin(1, root + b'z' * 256) + second + other + cancel(1)
+    tx += other + cancel(2) + second + cancel(0) + first + other
+    tx += step * 2 + other + step * 16 + begin(2, b'x' * 753) + step * 18
+    data, trace = exchange(tight, tx, args)
+    rows = parse(data)
+    assert rows[2] == rows[4] == rows[5] == ({rejected: 1}, 1)
+    assert rows[6:11] == [({}, 3), ({rejected: 2}, 3), ({}, 1), ({}, 5), ({}, 1)]
+    assert rows[11:15] == [({}, 3), ({}, 2), ({}, 3), ({rejected: 2}, 3)]
+    assert rows[17] == ({rejected: 2}, 3)
+    cold, _ = exchange(reference, first + second + step * 18, args)
+    assert rows[15:17] + rows[18:34] == parse(cold)[3:]
+    assert rows[34] == ({}, 4) and rows[-1][1] == 0
+    assert sum(2 in ids for ids, _ in rows[35:]) == 16
+    assert events(trace).count(b'credit') == 3
+
+    tx = first + step + cancel(0) + begin(0, b'd' * 300) + second
+    data, trace = exchange(tight, tx, args)
+    assert parse(data)[-1] == ({rejected: 1}, 1) and b'credit' not in events(trace)
+
+    # Four checkpoints, nine pages. The donor holds eight credits. After
+    # cancellation a new slot runs before the borrower, with no spare node.
+    prefix = bytes(range(256)) * 4
+    donor = begin(0, prefix + b'd' * 970)
+    borrower = begin(2, prefix + b'suffix')
+    pressure = begin(1, b'p' * 1000)
+    tx = donor + step * 4 + borrower + cancel(0) + pressure + step
+    tx += begin(3, b'q') + step * 24 + donor
+    data, trace = exchange(indexed, tx, args)
+    rows = parse(data)
+    assert rows[6:11] == [({}, 5), ({}, 4), ({}, 6), ({}, 6), ({rejected: 3}, 6)]
+    cold, _ = exchange(reference, borrower + step * 21, args)
+    tokens = [ids[2] for ids, _ in rows if 2 in ids]
+    assert len(tokens) == 16 and tokens == [ids[2] for ids, _ in parse(cold) if 2 in ids]
+    assert rows[-2:] == [({}, 0), ({}, 1)]
+    assert events(trace).count(b'hit') == 4
+    print('Live prefix admission, replay, cancellation, pinned path and cold parity passed')
+
+
 def http(reference, paged):
     # A one-token limit fits in the last page. A longer limit on the
     # same input must be rechecked, even on a tokenizer replay hit.
@@ -157,7 +202,9 @@ def http(reference, paged):
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == 'gpu':
+    if sys.argv[1] == 'credit':
+        credit(sys.argv[2], sys.argv[3], sys.argv[4], ['--slots', '4'])
+    elif sys.argv[1] == 'gpu':
         compare(sys.argv[2], sys.argv[3], [*sys.argv[4:], '--slots', '2',
                 '--prefill-chunk', '192', '--max-seq', '1536'], gpu=True)
     elif sys.argv[1] == 'async':

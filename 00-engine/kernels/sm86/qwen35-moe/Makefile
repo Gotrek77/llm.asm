@@ -126,6 +126,12 @@ test-slot-radix: test-slots
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DFULL_CHUNK -DQ4_POOL_BLOCKS=9 -o $(BUILD)/indexed.o tests/slot_radix.asm
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/indexed $(BUILD)/indexed.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_radix.py $(BUILD)/cold $(BUILD)/warm $(BUILD)/none $(BUILD)/tight $(BUILD)/indexed
+	$(MAKE) BUILD=$(BUILD)/credit-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_RADIX_CREDIT" $(BUILD)/credit-engine/main.o
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_RADIX_CREDIT -DFULL_CHUNK -DQ4_POOL_BLOCKS=3 -o $(BUILD)/credit-tight.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/credit-tight $(BUILD)/credit-tight.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_RADIX_CREDIT -DFULL_CHUNK -DQ4_POOL_BLOCKS=9 -o $(BUILD)/credit-indexed.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/credit-indexed $(BUILD)/credit-indexed.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py credit $(BUILD)/cold $(BUILD)/credit-tight $(BUILD)/credit-indexed
 	$(MAKE) BUILD=$(BUILD)/hot-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_RADIX_HOT" $(BUILD)/hot-engine/main.o
 	nasm -Werror -f elf64 -DQ4_RADIX -DQ4_RADIX_HOT -I../../../runtime/http-server/ -o $(BUILD)/hot.o tests/slot_radix.asm
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/hot $(BUILD)/hot.o $(SLOT_OBJS)

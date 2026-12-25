@@ -416,6 +416,16 @@ slot_begin:
     lea rdi,[rcx-1]
     push r8
 %ifdef Q4_RADIX
+%ifdef Q4_RADIX_CREDIT
+    mov esi,text_ids
+%ifdef SERVE_REPLAY
+    test r8d,r8d
+    jz .reserve
+    imul esi,[slot_current],SLOT_IDS*4
+    add esi,slot_ids
+.reserve:
+%endif
+%endif
     call radix_admit
 %else
     call kv_try_cover

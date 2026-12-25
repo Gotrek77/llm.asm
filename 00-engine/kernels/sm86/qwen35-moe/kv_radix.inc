@@ -40,6 +40,9 @@ radix_window: resq 1
 radix_credit: resq 1
 radix_limit:  resq KV_OWNERS
 radix_path:   resq KV_OWNERS        ; root = 0, evicted = -1
+%ifdef Q4_RADIX_CREDIT
+radix_pending: resq KV_OWNERS       ; last prebound edge awaiting STEP
+%endif
 
 section .text
 %ifndef SERVE_PREFIX
@@ -89,8 +92,7 @@ radix_init:
     pop r12
     ret
 
-; Charge the worst case before publishing the request. Mapping a shared
-; full block refunds one credit. Every writable tail keeps its own credit.
+; Charge the worst case before publishing the request.
 radix_admit:
     KV_CHECK_INDEXED .reject
     cmp rdi,KV_NBLOCKS*256
@@ -98,9 +100,16 @@ radix_admit:
     add rdi,255
     shr rdi,8
     cmp qword [radix_credit],rdi
+%ifdef Q4_RADIX_CREDIT
+    jb .share
+%else
     jb .reject
+%endif
     mov eax,[slot_current]
     sub [radix_credit],rdi
+%ifdef Q4_RADIX_CREDIT
+.admit:
+%endif
     mov [radix_limit+rax*8],rdi
     mov qword [radix_path+rax*8],0
     clc
@@ -109,8 +118,76 @@ radix_admit:
     stc
     ret
 
+%ifdef Q4_RADIX_CREDIT
+; RSI = candidate IDs, EDX = prompt length. Prove the entire saving before
+; taking any references. A partial chunk could pin an extra old tail.
+.share:
+    mov r15,rdi
+    mov r10d,edx
+    xor r8d,r8d
+    xor r14d,r14d
+.chunk:
+    mov edx,[prefill_limit]
+    cmp edx,r10d
+    cmova edx,r10d
+    test edx,edx
+    jz .reject
+    test dl,dl
+    jnz .reject
+    call radix_prefill.find
+    jnc .reject
+    mov rcx,[r12+kedge.npage]
+    add r14,rcx
+.live:
+    mov rax,[r12+kedge.pages+rcx*8-8]
+    cmp dword [rax+kpage.live],0
+    je .reject
+    loop .live
+    mov r8,r12
+    sub r10d,edx
+    mov rbx,r15
+    sub rbx,r14
+    cmp rbx,[radix_credit]
+    ja .chunk
+
+    mov r13d,[slot_current]
+    mov [radix_pending+r13*8],r12
+    inc dword [r12+kedge.children]   ; keep the whole path off the leaf LRU
+    mov [kv_used+r13*8],r14
+    sub [radix_credit],rbx
+.edge:
+    mov rbx,[r12+kedge.npage]
+.bind:
+    dec r14
+    dec rbx
+    mov rax,[r12+kedge.pages+rbx*8]
+    mov qword [rax+kpage.full],1
+    call radix_bind
+    test ebx,ebx
+    jnz .bind
+    mov r12,[r12+kedge.parent]
+    test r12,r12
+    jnz .edge
+    call radix_trace_credit
+    mov eax,r13d
+    mov rdi,r15
+    jmp .admit
+
+radix_unpin:
+    mov rax,[radix_pending+rdi*8]
+    test rax,rax
+    jz .done
+    dec dword [rax+kedge.children]
+    mov qword [radix_pending+rdi*8],0
+.done:
+    ret
+%endif
+
 ; EDI = slot. Return unused credits too (including cancel before STEP).
 radix_release:
+%ifdef Q4_RADIX_CREDIT
+    call radix_unpin
+%endif
     mov rax,[radix_limit+rdi*8]
     mov qword [radix_limit+rdi*8],0
     mov rcx,[kv_used+rdi*8]
@@ -328,19 +405,43 @@ radix_prefill:
     mov r8,[radix_path+r13*8]
     cmp r8,-1
     je forward
+%ifdef Q4_RADIX_CREDIT
+    call .find
+    jc .hit
+    jmp .miss
+
+; R8 = parent, RSI = candidate IDs, EDX = count. CF returns a matching
+; edge in R12 and advances RSI to the start of the next chunk.
+.found:
+    stc
+.return:
+    ret
+.find:
+    mov r9,rsi
+%endif
     mov r12d,radix_edges
 .lookup:
     cmp r12,[radix_end]
+%ifdef Q4_RADIX_CREDIT
+    jae .return
+%else
     jae .miss
+%endif
     cmp [r12+kedge.count],edx
     jne .next
     cmp [r12+kedge.parent],r8
     jne .next
     mov ecx,edx
     lea rdi,[r12+kedge.ids]
+%ifdef Q4_RADIX_CREDIT
+    mov rsi,r9
+    repe cmpsd
+    je .found
+%else
     mov rsi,[slot_idptr]
     repe cmpsd
     je .hit
+%endif
 .next:
     add r12,kedge_size
     jmp .lookup
@@ -397,6 +498,17 @@ radix_prefill:
     mov r14,[position]
     lea r15,[r14+rdx]
     mov [position],r15
+%ifdef Q4_RADIX_CREDIT
+    mov rax,[radix_pending+r13*8]
+    test rax,rax
+    jz .unbound
+    cmp rax,r12
+    jne .restore
+    mov edi,r13d
+    call radix_unpin
+    jmp .restore
+.unbound:
+%endif
     shr r15,8                       ; complete blocks after this chunk
     shr r14,8
     cmp r14,[kv_used+r13*8]
@@ -425,6 +537,9 @@ radix_prefill:
     cmp rbx,[r12+kedge.npage]
     jb .bind
     mov [kv_used+r13*8],r14
+%ifdef Q4_RADIX_CREDIT
+.restore:
+%endif
     mov rax,[r12+kedge.prev]
     mov [ple_prev],rax
     mov rax,[sR]                    ; consumed by greedy_head in this same STEP
@@ -469,3 +584,6 @@ RADIX_TRACE hit
 RADIX_TRACE map
 RADIX_TRACE cow
 RADIX_TRACE evict
+%ifdef Q4_RADIX_CREDIT
+RADIX_TRACE credit
+%endif
