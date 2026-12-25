@@ -52,6 +52,11 @@ q4_mtp_hcn:     db 'blk.40.nextn.hc_head_norm.weight',0
 q4_mtp_hcd:     db 'blk.40.nextn.hc_head_down.weight',0
 q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 
+%ifdef PAGED_MTP
+%ifndef PAGED_KV
+    %error PAGED_MTP requires PAGED_KV
+%endif
+%endif
 %ifndef MTP_K
 %define MTP_K 1
 %endif
@@ -2743,6 +2748,9 @@ mtp_decode_step_and_head:
     jae .mtp_single_fb
 .mtp_round:
 
+%ifdef PAGED_MTP
+    call kv_cover_verify
+%endif
     push rbx
     push rbp
     push r12

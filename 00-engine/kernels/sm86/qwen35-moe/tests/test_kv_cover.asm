@@ -1,7 +1,12 @@
 bits 64
 default rel
 %define QKV 24
+%define PAGED_MTP
+%ifndef MTP_K
+%define MTP_K 3
+%endif
 section .data
+position: dq 512-MTP_K
 kv_span: dq 3*1048576+4096
 kv_backed: dq 0
 kvwidth: dq 1024
@@ -27,8 +32,17 @@ _start:
     call kv_cover
     cmp qword [count],4
     jne fail_gpu
-    mov edi,513
-    call kv_cover
+    ; Input fits but the last verifier row crosses a page.
+    mov edi,42
+    call kv_cover_verify
+    cmp edi,42
+    jne failed
+    cmp qword [position],512-MTP_K
+    jne failed
+    cmp qword [count],8
+    jne fail_gpu
+    dec qword [position]
+    call kv_cover_verify
     cmp qword [count],8
     jne fail_gpu
     mov edi,1537

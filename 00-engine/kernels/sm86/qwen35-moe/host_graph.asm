@@ -723,9 +723,14 @@ alloc_state:
 %else
 %ifdef PAGED_KV
     jne .ok
+%ifdef PAGED_MTP
+    ; The eager fit estimate counts every base plane as resident.
+    jmp fail_gpu
+%else
     cmp byte [mtp_ready],0
     je fail_gpu
     jmp fail_state
+%endif
 .ok:
 %else
     jz fail_state
@@ -1108,8 +1113,14 @@ allocate_history:
     lea r14,[state_ptrs]
 .layer:
 %ifdef PAGED_KV
+%ifdef PAGED_MTP
+    ; The independent draft cursor can run ahead. Back its layer eagerly.
+    cmp r12,[nlayer]
+    jae .eager
+%else
     cmp byte [mtp_ready],0
     jne .eager
+%endif
     cmp qword [r13+QKV],0
     jne .eager
     mov rdi,[kv_bytes]

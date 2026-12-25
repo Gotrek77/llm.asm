@@ -266,6 +266,7 @@ test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 	$(ASM) -o $(BUILD)/kv-cover.o $<
 	ld -z noexecstack $(BUILD)/kv-cover.o -o $(BUILD)/kv-cover
 	$(BUILD)/kv-cover
+	$(MAKE) BUILD=$(BUILD)/paged-mtp-engine SASS_DEFINES="-DPAGED_KV -DPAGED_MTP" $(BUILD)/paged-mtp-engine/main.o
 
 test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt test-kv-blocks
 	python3 -m py_compile tests/check_d*_decode.py

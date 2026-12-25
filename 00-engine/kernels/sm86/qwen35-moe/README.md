@@ -383,8 +383,12 @@ chunk, mapping up to eight increments per plane at once. Decode still
 grows the cache on demand. Only a backing allocation rejected before mapping
 is retried in 1 MiB pieces. The last mapping is rounded to 4 KiB. Chat /stats includes
 the mapped KV bytes. Mappings are retained across /clear; no eviction or
-cross-request sharing. Only active when MTP is **off**. With MTP the engine
-allocates the full cache at startup. Demand backing can instead run out of
+cross-request sharing. With MTP the engine normally allocates the full
+cache at startup. To grow the target cache on demand during speculation,
+build with `SASS_DEFINES="-DPAGED_KV -DPAGED_MTP"`. Each new round maps
+the input and all potential verify rows before launching the draft. The
+draft layer still uses a separate eager cache; rejected rows stay mapped.
+The state counter in /stats reports the base model. Demand backing can run out of
 VRAM during prefill or generation: `fail_gpu` terminates the process before
 launching the next graph. These runs use 4 KiB GPU pages, even for
 long contexts where eager allocation can use 2 MiB pages.
