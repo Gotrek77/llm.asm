@@ -3471,6 +3471,13 @@ gsq_qact:
 ;   R8  = scale_va (for bit1), R9D = prefer_4w (1 = use 4w when K>=1024 & Q8_0)
 ; Uses turbo 128-thread Zero-I2FP kernels for Q8_0, Q4_K, Q6_K, F32; fallback otherwise.
 emit_fast_gemv:
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .normal
+    cmp qword [batch],1
+    ja emit_body_projection
+.normal:
+%endif
 %ifdef GSQ_MMQ
 %ifndef SASS_SM120
     ; For 9..15 columns CUDA selects the same two groups of eight as
@@ -4135,6 +4142,11 @@ emit_fast_gemv:
 %endif
 
 .try_q8:
+%ifdef Q4_BATCH_WIDE
+    ; Raw HC/gate slices must keep solo arithmetic even at B=16.
+    cmp byte [body_baking],0
+    jne .try_q8_gemv
+%endif
 %ifdef GSQ_MMQ
     cmp byte [gsq_iq],0
     je .normal_q8
@@ -5757,6 +5769,9 @@ d7_gu_rank_ok:
 %endif
 %endif
 
+%ifdef Q4_BATCH_WIDE
+%include "host_batch_body.inc"
+%endif
 ; ============================================================================
 ; Emit the complete trunk forward pass QMDs for current [batch] and
 ; RDI = ids_va (state_va for persistent decode, token_ids_va for dynamic).
@@ -5776,6 +5791,12 @@ emit_forward_layers:
     jnz .broadcast
 %endif
     call emit_embed
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .one_embed
+    call body_embed_peer
+.one_embed:
+%endif
     cmp byte [is_qwen4],0
     je .emb_q35
     mov rax,[sx]
@@ -5827,7 +5848,14 @@ emit_one_layer:
     je .q35_attn_norm
     cmp r12,1
     jne .q4_no_ple
+%ifdef Q4_BATCH_WIDE
+    BODY_SPLIT ple
+.ple_slot:
+%endif
     call emit_ple_block
+%ifdef Q4_BATCH_WIDE
+    BODY_JOIN ple,.ple_slot
+%endif
 .q4_no_ple:
     mov rdi,[sR]
     mov rsi,[r13+HC_AN]
@@ -5940,6 +5968,10 @@ emit_one_layer:
     jmp .dn_conv
 
 .dn_sep_proj:
+%ifdef Q4_BATCH_WIDE
+    call wide_gdn_input
+    jc .dn_after_z
+%endif
 %ifdef SASS_SM120
 %ifndef NO_P21_IMMA_MULTI
     ; P21: attn_qkv | attn_gate (| the stacked alpha | beta into sab) as one launch.
@@ -6031,9 +6063,16 @@ emit_one_layer:
     call ab_multi_mv                ; one token: alpha | beta in one multi-projection GEMV
     test eax,eax
     jnz .dn_conv
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    jne .dn_ab_raw
+%endif
     call ab_pack_gemm               ; a prompt: alpha | beta as one pack GEMM
     test eax,eax
     jnz .dn_conv
+%ifdef Q4_BATCH_WIDE
+.dn_ab_raw:
+%endif
 %endif
     mov rdi,[r13+ALPHA]
     mov rsi,[sx_norm]
@@ -6051,6 +6090,13 @@ emit_one_layer:
     call emit_fast_gemv
 
 .dn_conv:
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_private
+    mov qword [batch],1               ; one temporal step per independent state
+    jmp .dn_conv_normal
+.dn_private:
+%endif
     cmp byte [mtp_verify_snap],0
     je .dn_conv_normal
 %ifdef GSQ_MMQ
@@ -6131,6 +6177,16 @@ emit_one_layer:
     mov dword [grid_z],1
     mov rsi,[convwidth]
     shr rsi,7
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_serial_conv
+    xor edi,edi
+    call wide_gdn_table
+    mov [args+0x10],rax
+    OP_EX k_conv4_l2_wide,rsi,128,48,1024
+    jmp .dn_delta_fast
+.dn_serial_conv:
+%endif
     OP_EX k_conv4_l2_fused,rsi,128,48,1024
 %ifdef SASS_SM120
 .dn_conv_done:
@@ -6452,6 +6508,18 @@ emit_one_layer:
 .dn_delta_loop:
 %endif
 %endif
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_serial_delta
+    mov edi,8
+    call wide_gdn_table
+    mov [args+0x38],rax
+    OP_EX k_delta128_wide,rsi,128,48,1024
+    mov eax,[wide_live]
+    mov [batch],rax                   ; sigmoid gate already accepts dense rows
+    jmp .dn_after_delta
+.dn_serial_delta:
+%endif
     OP_EX k_delta128_fast,rsi,128,48,1024
 
 .dn_after_delta:
@@ -6630,6 +6698,10 @@ emit_one_layer:
     jmp .fa_qk_rope
 
 .fa_sep_proj:
+%ifdef Q4_BATCH_WIDE
+    call wide_attn_input
+    jc .fa_qk_rope
+%endif
 %ifdef SASS_SM120
 %ifndef NO_P21_IMMA_MULTI
     ; P21: q | k | v as one launch.
@@ -6740,6 +6812,15 @@ emit_one_layer:
     mov rsi,[nkv]
     add rsi,rsi
     add rsi,[nhead]
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_serial_qk
+    mov dword [args+0x6c],1          ; independent decode rows use the B=1 RMS order
+    call wide_attn_plan
+    OP_EX k_qk_rope_wide,rsi,128,50,1024
+    jmp .fa_native
+.fa_serial_qk:
+%endif
     mov edi,k_qk_norm_rope_kv
     mov eax,k_qk_norm_rope_kv_half
     cmp byte [kv_half],0
@@ -6782,6 +6863,9 @@ emit_one_layer:
 %endif
 
     ; 4-Warp FlashDecoding (decode) OR 4-Query Shared-KV Prefill (batch >= 16, hdim == 256)
+%ifdef Q4_BATCH_WIDE
+.fa_native:
+%endif
     ARG64_AT 0x00,[sq]
     ARG64_AT 0x08,[r14]             ; k_cache
     ARG64_AT 0x10,[r14+8]           ; v_cache
@@ -6796,6 +6880,13 @@ emit_one_layer:
     movss xmm1,[one]
     divss xmm1,xmm0
     movss [args+0x3c],xmm1
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_serial_attention
+    call wide_attn_emit
+    jmp .fa_wo
+.fa_serial_attention:
+%endif
     cmp qword [hdim],256
     jne .fa_attn_dec
 %ifndef SASS_SM120
@@ -7029,6 +7120,14 @@ emit_one_layer:
     cmp qword [batch],4
     ja .fa_vector
 %ifndef SASS_SM120
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_position
+    mov eax,[slot_current]
+    cmp byte [body_stripes+rax],1
+    jmp .fa_check_stripes
+.fa_position:
+%endif
     ; Qwen4 verify and decode must switch reductions on the same token.
     cmp byte [is_qwen4],0
     je .fa_stripe_threshold
@@ -7300,6 +7399,9 @@ emit_one_layer:
     call emit_rmsnorm
 %endif
 .ffn_norm_done:
+%ifdef Q4_BATCH_WIDE
+    BODY_SPLIT ffn
+%endif
 
     cmp qword [experts],0
     jne .moe
@@ -9039,6 +9141,9 @@ emit_one_layer:
     pop qword [sR]
     pop qword [batch]
 %endif
+%ifdef Q4_BATCH_WIDE
+    BODY_JOIN ffn,.moe
+%endif
 %ifdef PROFILE_QMD
     mov dword [profile_group],0
 %endif
@@ -9196,6 +9301,25 @@ emit_argmax_from:
 
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
+%ifdef Q4_BATCH_WIDE
+    ; Match each slot's baked attention path, including after a reset.
+    mov eax,[slot_current]
+    cmp qword [position],DECODE_LONG_POSITION
+    setae byte [body_stripes+rax]
+    cmp byte [body_enabled],0
+    je .solo
+    ; A private graph update only affects plans referencing this
+    ; slot. EAX is its ID, not the row number in the packed graph.
+    call wide_park_invalidate
+    cmp qword [batch_head_tail],0
+    je .solo
+    mov edi,wide_bound
+    mov ecx,[wide_live]
+    repne scasd
+    jne .solo
+    mov qword [batch_head_tail],0
+.solo:
+%endif
     cmp qword [position],DECODE_LONG_POSITION
     setae byte [dec_long]
 %ifndef SASS_SM120

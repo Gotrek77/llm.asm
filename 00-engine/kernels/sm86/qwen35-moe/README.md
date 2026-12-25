@@ -618,6 +618,35 @@ the command. An ordinary STEP resumes all requests. This works with
 both slot protocols. Pausing retains the slot and its KV reservation;
 cancel a disconnected reader to return that capacity.
 
+### Continuous batching across layers
+
+Run `make test-wide-plan` on Linux x86-64 to inspect the real scheduler's
+launch chain against a host allocation and submission fixture. Build the
+same path for inference in a fresh directory:
+
+```sh
+make BUILD=build/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" all
+```
+
+Use `--slot-stream --slots 4`, `8` or `16` with `--kv-fp16`. A wide plan
+needs at least three live decode rows. With fewer, the worker submits
+the private chains even if more slots are resident.
+
+Each round packs the live decode rows, keeping a per-request state table.
+Compatible Q5_K, Q8_0 and Q6_K projections share weights. Independent
+recurrent states and attention positions are preserved. The expert stage
+still visits individual rows. The plan cache uses membership and attention
+geometry. Layout or capacity mismatches retain the private chain.
+
+`Q4_BATCH_WIDE` enables the full plan, including the cache, reductions,
+recurrent state, attention and QKV projections. It requires `Q4_MIXED`,
+contiguous K/V planes and synchronous submission. It cannot be built
+with `Q4_BLOCKS`, `Q4_SLOT_ASYNC` or `GSQ_MMQ`. Leave
+`Q4_BATCH_TRACE` off for timings. With an indexed model, BEGIN rejects
+requests needing more than 2,051 KV rows; the dense plan does not
+maintain a private sparse index for each row. The shared projection path requires
+the checked hybrid layer and tensor layouts. Layer counts come from GGUF.
+
 ### Batch the Qwen4 output head on SM86 and SM89
 
 With the two-row Q6_K kernel installed, add `-DQ4_BATCH_HEAD` to `-DQ4_MIXED` for greedy slot streams with a Q6_K

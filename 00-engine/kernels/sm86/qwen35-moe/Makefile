@@ -50,6 +50,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
+$(BUILD)/kernels.o: kernels_batch_wide.inc gdn_decay.inc wide_q6.inc
 $(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc down_window.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
@@ -348,3 +349,16 @@ test-gpu-sample: $(BUILD)/math.o
 	nasm $(ASMFLAGS) -DGPU_SAMPLE -Werror -f elf64 -I./ -o $(sample_dir)/fallback.o tests/test_sample_fallback.asm
 	ld -z noexecstack -o $(sample_dir)/fallback $(sample_dir)/fallback.o $(BUILD)/math.o
 	$(sample_dir)/fallback
+
+$(BUILD)/slot-wide: tests/slot_wide.asm tests/wide_park_fixture.inc $(BUILD)/qwen35
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -e check_slot_wide -o $@ $@.o \
+	    --wrap=gpu_alloc --wrap=gpu_submit_compute --wrap=gpu_wait_u64 \
+	    $(if $(filter -DQ4_BATCH_WIDE,$(SASS_DEFINES)),--wrap=sb_plan) \
+	    $(filter-out $(BUILD)/main.o,$(OBJS)) $(BUILD)/scheduler.o
+
+test-decode-checks: test-wide-plan
+.PHONY: test-wide-plan
+test-wide-plan:
+	$(MAKE) BUILD=$(BUILD)/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" $(BUILD)/wide/slot-wide
+	python3 -B tests/test_slot_wide.py $(BUILD)/wide/slot-wide

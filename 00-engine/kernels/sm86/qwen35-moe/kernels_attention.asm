@@ -2589,7 +2589,17 @@ KERNEL k_flash256_decode
 
 ; A lane owns one score stripe. All eight warps in a head CTA compute identical
 ; coefficients, then each thread reduces one of the 256 output channels.
+%assign merge_private 0
+%assign merge_variants 1
+%ifdef Q4_BATCH_WIDE
+%assign merge_variants 2
+%endif
+%rep merge_variants
+%if merge_private
+KERNEL k_attn_merge_wide
+%else
 KERNEL k_attn_merge_stripes
+%endif
     S_S2R R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_S2R R3, SR_CTAID_Y, CTRL_WR(2, 1)
@@ -2601,7 +2611,15 @@ KERNEL k_attn_merge_stripes
     S_MOV_C0 R9, 0x184, CTRL_ALU(1)
     S_MOV_C0 R14, 0x190, CTRL_ALU(6)
     S_LOP3_I R2, R0, 31, LOP3_AND, CTRL_WAIT(1, 1)
+%if merge_private
+    S_MOV_C0 R10, 0x188, CTRL_ALU(1)
+    S_MOV_C0 R11, 0x18c, CTRL_ALU(6)
+    S_IMAD_WIDE_U32_I R10, R3, 64, R10, CTRL_WAIT(6, 6)
+    S_LDG_E R3, R10, 32, CTRL_WR(1, 2)
+    S_IMAD_R R1, R3, R14, R1, CTRL_WAIT(2, 6)
+%else
     S_IMAD_R R1, R3, R14, R1, CTRL_WAIT(6, 6)
+%endif
     S_IMAD_WIDE_U32_I R4, R1, 33792, R4, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I R10, R2, 1056, R4, CTRL_ALU(6)
     S_LDG_E_64 R16, R10, 1024, CTRL_WR(0, 1)
@@ -2656,3 +2674,7 @@ KERNEL k_attn_merge_stripes
     S_FMUL_R R26, R26, R25, CTRL_ALU(6)
     S_STG_E R8, 0, R26, CTRL_ALU(4)
     FINISH
+%assign merge_private 1
+%endrep
+%undef merge_private
+%undef merge_variants

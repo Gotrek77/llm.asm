@@ -207,6 +207,17 @@
         %assign qwen_distance qwen_distance/2
     %endrep
 %endmacro
+; Interleave the XOR butterflies without reassociating either sum.
+%macro REDUCE_FP32_PAIR 4
+    %assign %%d 16
+    %rep 5
+        S_SHFL_BFLY %3, %1, %%d, CTRL_WR(1, 1)
+        S_SHFL_BFLY %4, %2, %%d, CTRL_WR(2, 4)
+        S_FADD_R %1, %1, %3, CTRL_WAIT(2, 1)
+        S_FADD_R %2, %2, %4, CTRL_WAIT(4, 6)
+        %assign %%d (%%d >> 1)
+    %endrep
+%endmacro
 %macro SIGMOID 2
     S_FMUL_I %2,%1,0xbfb8aa3b,ALU
     XU MUFU_EX2,%2,%2

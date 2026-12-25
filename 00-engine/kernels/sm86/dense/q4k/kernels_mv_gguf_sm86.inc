@@ -41,7 +41,8 @@ global k_mv_q4kg, k_mv_q5kg
 ; MVG_COMPUTE W, H, X, D, Q, wait mask, accumulate predicate, Q5?
 ; Temps R72..R87. Each group of independent instructions ends with a
 ; 6-cycle stall before the next group reads its results.
-%macro MVG_COMPUTE 8
+; Optional last argument stops after unpacking one shared weight tile.
+%macro MVG_COMPUTE 8-9 0
     ; nibbles: T0..3 low (sub-block 2j), T4..7 high (2j + 1)
     S_LOP3_I            R72, %1, 0x0f0f0f0f, LOP3_AND, CTRL_WAIT(%6, 1)
     S_LOP3_I            R73, (%1 + 1), 0x0f0f0f0f, LOP3_AND, CTRL_ALU(1)
@@ -92,6 +93,7 @@ global k_mv_q4kg, k_mv_q5kg
     S_IMAD_I            R75, R85, 16, R75, CTRL_ALU(1)
     S_IMAD_I            R79, R86, 8, R79, CTRL_ALU(6)
 %endif
+%if !%9
     ; dp4a: R72 = low . x_lo, R76 = high . x_hi (two chains each); R85, R86 =
     ; the sums of the lane's 16 x_lo, x_hi (dp4a with 0x01010101 in R21): the
     ; minimum term on the quantized activations, as llama.cpp's vec_dot_q4_K_q8_1
@@ -143,10 +145,12 @@ global k_mv_q4kg, k_mv_q5kg
     S_FFMA_R            R80, R81, R86, R80, CTRL_ALU(6)     ; + m_hi d_x_hi sum q_hi
     S_FFMA_R            R12, R73, R72, R12, CTRL_ALU(6), %7  ; acc += d (...)
     S_FFMA_NEGA_R       R12, R77, R80, R12, CTRL_ALU(6), %7  ; acc -= dmin (...)
+%endif
 %endmacro
 
 ; EMIT_MV_KG 4|5, block bytes
-%macro EMIT_MV_KG 2
+; The wide kernels reuse only the lane and pointer setup.
+%macro EMIT_MV_KG 2-3 0
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)
     S_MOV_C0            R2, 0x184, CTRL_ALU(1)              ; blocks per row
@@ -196,6 +200,7 @@ global k_mv_q4kg, k_mv_q5kg
 %if %1 == 5
     S_IMAD_WIDE_U32_I   R14, R20, 16, R4, CTRL_ALU(6)       ; qh: head + 16 (c % 2) (+ 16 in the load)
 %endif
+%if !%3
 %%lp:
     S_ISETP_U32_R       CMP_LT, P0, R3, R2, CTRL_ALU(1)
     S_IADD3_R           R27, R3, R17, RZ, CTRL_ALU(6)       ; this lane's block, stage A
@@ -238,6 +243,7 @@ global k_mv_q4kg, k_mv_q5kg
     S_STG_E             R6, 0, R12, CTRL_ALU(6)
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
+%endif
 %endmacro
 
 align 256

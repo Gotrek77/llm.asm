@@ -1323,6 +1323,9 @@ global k_swiglu_quant_q8_batch
 %define F32_EIGHTH 0x3e000000
 %define LOP3_NOTA_AND_B 0x0c
 global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
+%ifdef Q4_BATCH_WIDE
+%include "kernels_batch_wide.inc"
+%endif
 %include "decode_quant.inc"
 %include "kernels_dp4a.asm"
 %undef S_Q4K_PAD_256
