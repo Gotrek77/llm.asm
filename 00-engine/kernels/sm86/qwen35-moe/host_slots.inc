@@ -25,6 +25,9 @@ slot_req: resd 3
 slot_out: resd 2
 slot_arena: resq 1
 slot_rows: resb SLOT_MAX*work_size
+%ifdef Q4_DECODE_FIRST
+slot_prompts: resb SLOT_MAX*work_size
+%endif
 slot_cursor: resq 1
 slot_end: resq 1
 slot_idptr: resq 1
@@ -628,6 +631,48 @@ slot_step:
     mov [slot_owed],edx
     mov dword [slot_budget],0
 .normal:
+%endif
+%ifdef Q4_DECODE_FIRST
+    ; Leave leading prompts and the first decode run in place. Only
+    ; prompts between decodes can split a chain.
+    mov r8d,eax
+    mov esi,slot_rows
+.leading:
+    cmp r8d,3
+    jb .ordered
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .chain
+    add esi,work_size
+    dec r8d
+    jmp .leading
+.chain:
+    add esi,work_size
+    dec r8d
+    cmp r8d,2
+    jb .ordered
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .chain
+    ; Compact remaining decodes. Keep prompt order for budget rotation.
+    mov edi,esi
+    mov edx,slot_prompts
+.partition:
+    mov ecx,work_size
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .ready
+    xchg edi,edx
+    rep movsb
+    xchg edi,edx
+    jmp .partition_next
+.ready:
+    rep movsb
+.partition_next:
+    dec r8d
+    jnz .partition
+    mov esi,slot_prompts
+    mov ecx,edx
+    sub ecx,esi
+    rep movsb
+.ordered:
 %endif
     imul rax,work_size
     add rax,slot_rows

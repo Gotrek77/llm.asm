@@ -173,6 +173,10 @@ test-slot-async: test-slots
 	python3 -B tests/test_slot_async.py $(BUILD)/slot-async
 	python3 -B tests/test_multi_slots.py $(BUILD)/slot-async
 	$(MAKE) BUILD=$(BUILD)/async SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC" $(BUILD)/async/main.o
+	$(MAKE) BUILD=$(BUILD)/first-engine SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC -DQ4_DECODE_FIRST" $(BUILD)/first-engine/main.o
+	nasm -Werror -f elf64 -DQ4_SLOT_ASYNC -DQ4_DECODE_FIRST -I../../../runtime/http-server/ -o $(BUILD)/first.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/first $(BUILD)/first.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_decode_first.py $(BUILD)/slot-async $(BUILD)/first
 
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin

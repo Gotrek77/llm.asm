@@ -391,6 +391,15 @@ long contexts where eager allocation can use 2 MiB pages.
 
 Run `make test-kv-cover` on Linux x86-64 to check coverage and handle cleanup without a GPU.
 
+## Coalesce decodes on mixed steps
+
+Add `-DQ4_DECODE_FIRST` to a mixed slot build to join separated decode
+runs. Leading prompts keep their place. An intervening prompt moves
+behind the chain and no longer splits it.
+The scheduler still charges the original chunks in round-robin order.
+Read completions by slot ID: the first token of an intervening prompt can
+wait for the decode chain. This changes ordering, not the STEP budget.
+
 ## Stream completed slots during a decode chain
 
 On SM86 and SM89, add `-DQ4_SLOT_ASYNC` to `-DQ4_MIXED`. Use
