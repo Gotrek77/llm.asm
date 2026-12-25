@@ -783,7 +783,7 @@ flush_client:
     mov dword [rbx+Client.state], INFERRING
     call rearm
 %ifdef Q4_HTTP
-    jmp fatal
+    ret
 %else
     jmp ask_token
 %endif

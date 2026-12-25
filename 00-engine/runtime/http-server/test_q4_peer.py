@@ -13,6 +13,7 @@ if sys.argv[3:]:
 reader = sys.stdin.buffer
 writer = sys.stdout.buffer
 live = {}
+pieces = {}
 starts = 0
 refill_steps = None
 
@@ -49,14 +50,22 @@ while True:
                     assert refill_steps >= 4, ("refill interrupted decoders", refill_steps)
             if refill_steps is not None:
                 refill_steps = 0
-            live[slot] = (prompt[:1], limit)
+            pieces.pop(slot, None)
+            if prompt == b"split":
+                pieces[slot] = iter([b'A"\xf0', b'\x9f', b'\x98\x80ST', b'OP!', b'tail'])
+            if prompt == b"partial":
+                pieces[slot] = iter([b'X\xe2', b'\x82'])
+            piece = bytes(4096) if prompt == b"pressure" else prompt[:1]
+            live[slot] = (piece, limit)
     elif op == 2:
         time.sleep(.002)
         if refill_steps is not None:
             refill_steps += 1
         for s, (piece, left) in reversed(list(live.items())):
-            frame(0x1102, s, piece)
-            if left == 1:
+            data = next(pieces[s], None) if s in pieces else piece
+            if data is not None:
+                frame(0x1102, s, data)
+            if left == 1 or data is None:
                 del live[s]
                 if refill_steps is None or refill_steps >= 4:
                     refill_steps = 0

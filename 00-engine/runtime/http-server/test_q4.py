@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
+from pathlib import Path
 import json
 import select
 import socket
@@ -42,7 +43,10 @@ with launch(cmd) as port:
     overflow = request(port, TEXT, completion("x" * 4096, 1), 400)
     assert overflow["error"]["code"] == 400
     assert "context" in overflow["error"]["message"]
-    for fields in (dict(prompt=""), dict(prompt="a\0b"), dict(stream=True),
+    for fields in (dict(prompt=""), dict(prompt="a\0b"), dict(stream="true"),
+                   dict(stream=True, stop=[]), dict(stream=True, stop=[""]),
+                   dict(stream=True, stop=["s"] * 5), dict(stream=True, stop="x" * 257),
+                   dict(stream=True, stream_options={"unknown": True}),
                    dict(temperature=0.1), dict(stop=["Z"]), dict(top_p=1),
                    dict(max_tokens=2049), dict(prompt="x" * 60000)):
         assert "error" in request(port, TEXT, {"prompt": "a", **fields}, 400)
@@ -67,6 +71,86 @@ with launch(cmd) as port:
         assert not peer.done()
         assert peer.result()["choices"][0]["text"] == "p" * 256
     print("Qwen4 slot HTTP checks passed")
+
+
+def stream(stack, port, prompt, limit, **fields):
+    client = HTTPConnection(HOST, port, timeout=15)
+    stack.callback(client.close)
+    body = dict(completion(prompt, limit), stream=True, **fields)
+    client.request("POST", TEXT, json.dumps(body))
+    response = client.getresponse()
+    stack.callback(response.close)
+    assert response.status == 200 and response.getheader("Content-Type") == "text/event-stream"
+    return client, response
+
+
+def event(response):
+    line = response.readline()
+    assert line.startswith(b"data: ") and response.readline() == b"\n", line
+    return json.loads(line[6:].decode("utf-8"))
+
+
+def finish(response, reason, usage=None):
+    text = []
+    ids = set()
+    while True:
+        data = event(response)
+        ids.add((data["id"], data["created"]))
+        choice, = data["choices"]
+        if choice["finish_reason"] is not None:
+            assert choice["finish_reason"] == reason and not choice["text"]
+            break
+        assert choice["text"]
+        text.append(choice["text"])
+    assert len(ids) == 1
+    if usage is not None:
+        data = event(response)
+        assert data["choices"] == [] and data["usage"]["completion_tokens"] == usage
+    assert response.read() == b"data: [DONE]\n\n"
+    return "".join(text)
+
+
+with launch(cmd) as port, ExitStack() as stack:
+    assert "error" in request(port, TEXT, dict(completion("x" * 4096, 1), stream=True), 400)
+    client, response = stream(stack, port, "abort", 1024)
+    assert event(response)["choices"][0]["text"] == "a"
+    assert request(port, "/metrics")["q4_live_mask"] == 1
+    _, stopped = stream(stack, port, "stop", 512, stop=["sss", "z"])
+    assert finish(stopped, "stop") == ""
+    wait_metric(port, "q4_cancels_total")
+    client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    response.close()
+    client.close()
+    wait_metric(port, "q4_cancels_total", minimum=2)
+    conn, result = stream(stack, port, "retry", 5, stop="rrrrrr")
+    assert finish(result, "length") == "rrrrr"
+    sock = conn.sock
+    conn.request("POST", TEXT, json.dumps(completion("buffered", 2)))
+    assert json.loads(conn.getresponse().read())["choices"][0]["text"] == "bb"
+    assert sock is conn.sock and sock is not None
+    print("Incremental SSE, stop, reset and same-connection buffered reuse passed")
+
+
+# The byte fixtures need a peer that can emit more than one repeated byte.
+byte_peer = Path(__file__).resolve().with_name("test_q4_peer.py")
+with launch([*cmd[:2], str(byte_peer), *cmd[3:]]) as port, ExitStack() as stack:
+    _, split = stream(stack, port, "split", 10, stop=["STOP", "END"],
+                      stream_options={"include_usage": True})
+    _, partial = stream(stack, port, "partial", 10)
+    assert finish(split, "stop", 4) == 'A"😀'
+    assert finish(partial, "stop") == "X�"
+    wait_metric(port, "q4_cancels_total")
+    slow = HTTPConnection(HOST, port, timeout=15)
+    stack.callback(slow.close)
+    slow.connect()
+    slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    slow.request("POST", TEXT, json.dumps(dict(completion("pressure", 2048), stream=True)))
+    wait_metric(port, "q4_live_mask")
+    assert request(port, TEXT, completion("fast", 4))["choices"][0]["text"] == "ffff"
+    stats = wait_metric(port, "q4_cancels_total", minimum=2)
+    assert stats["client_aborts_total"] == 1 and stats["q4_live_mask"] == 0, stats
+    assert request(port, TEXT, completion("reuse", 1))["choices"][0]["text"] == "r"
+    print("SSE split UTF-8, stop across pieces, EOS and slow reader isolation passed")
 
 
 def submit(stack, port, prompt, limit):

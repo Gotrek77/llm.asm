@@ -5,6 +5,11 @@
 %define Q4_CANCEL 3
 %define Q4_INITIAL_FILL -1
 %define Q4_REFILL_STEPS 4
+; One new piece, up to 255 bytes of partial stop and 3 of UTF-8.
+%define Q4_CARRY 258
+%define Q4_RAW (ABI_MAX_PIECE + Q4_CARRY)
+%define Q4_PENDING 131072
+%define Q4_EVENT (6 * Q4_RAW + 8192)
 struc Q4Slot
  .client: resq 1
  .limit: resd 1
@@ -14,6 +19,11 @@ struc Q4Slot
  .raw: resq 1
  .wire: resq 1
  .capacity: resq 1
+ .stream: resd 1
+ .usage: resd 1
+ .created: resq 1
+ .nstop: resq 1
+ .stops: resb 4 * J_SIZE
 endstruc
 
 section .data
@@ -36,7 +46,7 @@ q4_starts: resd 1
 q4_refill_wait: resd 1
 
 section .rodata
-q4_keys: dq k_prompt, k_max, k_model, k_stream, k_temperature
+q4_keys: dq k_prompt, k_max, k_model, k_stream, k_temperature, k_stop, k_options
 q4_keys_end:
 
 section .text
@@ -46,8 +56,7 @@ q4_slot:
     add edi, q4_slots
     ret
 
-; Count only known scalar fields. Surplus nodes mean a duplicate key,
-; unsupported parameter or nested value.
+; Count recognized nodes. Surplus nodes are duplicate or unknown keys.
 q4_validate:
     cmp dword [chat], 0
     jne .bad
@@ -60,10 +69,36 @@ q4_validate:
     test rax, rax
     jz .next
     add r13, 2*J_SIZE
-    cmp qword [r12], k_stream
+    cmp qword [r12], k_stop
+    je .stop
+    cmp qword [r12], k_options
     jne .temperature
-    cmp byte [rax+J_TYPE], 'f'
+    cmp byte [rax+J_TYPE], '{'
     jne .bad
+    mov rdi, rax
+    mov esi, k_usage
+    call field
+    test rax, rax
+    jz .bad
+    add r13, 2*J_SIZE
+    jmp .stream_only
+.stop:
+    cmp byte [rax+J_TYPE], '"'
+    je .stream_only
+    cmp byte [rax+J_TYPE], '['
+    jne .bad
+    mov rdx, [rax+J_NEXT]
+    sub rdx, rax
+    sub rdx, J_SIZE
+    jz .bad
+    add r13, rdx
+.stream_only:
+    getkey nodes,k_stream
+    test rax, rax
+    jz .bad
+    cmp byte [rax+J_TYPE], 't'
+    jne .bad
+    jmp .next
 .temperature:
     cmp qword [r12], k_temperature
     jne .next
@@ -184,8 +219,8 @@ q4_detach:
     syscall
     test eax, eax
     js fatal
-    cmp dword [rbx+Client.state], INFERRING
-    jne .ret
+    cmp dword [rbx+Client.state], SEND_FINAL
+    je .ret
     inc qword [aborted]
 .ret:
     ret
@@ -198,8 +233,15 @@ q4_available:
     mov edx, -1
 .scan:
     call q4_slot
-    cmp qword [rdi+Q4Slot.client], 0
+    mov rax, [rdi+Q4Slot.client]
+    test rax, rax
+    jz .vacant
+    cmp dword [rax+Client.state], SEND_FINAL
     jne .next
+    bt [q4_live], ecx
+    jc .cancel
+    jmp .next
+.vacant:
     bt [q4_live], ecx
     jc .cancel
     mov edx, ecx
@@ -269,6 +311,10 @@ begin_inference:
     xor edi, edi
     imul esi, [max_tokens], 7 * ABI_MAX_PIECE
     add esi, 8192
+    cmp dword [streaming], 0
+    je .allocate
+    mov esi, Q4_RAW + Q4_PENDING
+.allocate:
     mov edx, 3                         ; PROT_READ | PROT_WRITE
     mov r10d, 0x22                     ; MAP_PRIVATE | MAP_ANONYMOUS
     mov r8, -1
@@ -286,6 +332,31 @@ begin_inference:
     mov [rdi+Q4Slot.limit], eax
     mov qword [rdi+Q4Slot.count], 0
     mov qword [rdi+Q4Slot.length], 0
+    mov eax, [streaming]
+    mov [rdi+Q4Slot.stream], eax
+    test eax, eax
+    jz .begin
+    mov rdx, [stop_count]
+    mov [rdi+Q4Slot.nstop], rdx
+    mov eax, [include_usage]
+    mov [rdi+Q4Slot.usage], eax
+    mov rax, [rdi+Q4Slot.raw]
+    add rax, Q4_RAW
+    mov [rdi+Q4Slot.wire], rax
+    ; Strings live in Client.input until the last write. The node
+    ; descriptors themselves are overwritten by the next JSON parse.
+    lea rdi, [rdi+Q4Slot.stops]
+    xor r8d, r8d
+.copy:
+    cmp r8, rdx
+    jae .begin
+    mov rsi, [stops+r8*8]
+    mov ecx, J_SIZE
+    rep movsb
+    inc r8d
+    jmp .copy
+.begin:
+    mov ecx, [q4_target]
     mov eax, Q4_BEGIN
     jmp q4_command
 .busy:
@@ -454,13 +525,21 @@ q4_progress:
     mov rbx, [r15+Q4Slot.client]
     test rbx, rbx
     jz .ret
+    cmp dword [rbx+Client.state], SEND_NEXT
+    je .pending
     mov rax, [now]
     mov [rbx+Client.touched], rax
+.pending:
+    mov dword [finished], 0
     mov eax, [r15+Q4Slot.count]
     cmp eax, [r15+Q4Slot.limit]
     je .length
     bt [q4_live], ecx
-    jc .ret
+    jnc .stop
+    cmp dword [r15+Q4Slot.stream], 0
+    je .ret
+    jmp .render
+.stop:
     mov dword [finished], 1
     jmp .render
 .length:
@@ -473,13 +552,97 @@ q4_progress:
     mov [prompt_tokens], rax
     mov rax, [r15+Q4Slot.length]
     mov [raw_len], rax
+    mov dword [chat], 0
+    cmp dword [r15+Q4Slot.stream], 0
+    jne q4_stream
     add rax, [r15+Q4Slot.raw]
     mov [r15+Q4Slot.wire], rax
     mov eax, 201
     xor edi, edi
     syscall
     mov [created], rax
-    mov dword [chat], 0
     jmp finish_response
+.ret:
+    ret
+
+; STEP advances all live slots. A backlogged socket must neither hold up
+; the next round nor let a partial write be overwritten.
+q4_stream:
+    mov rdi, [r15+Q4Slot.wire]
+    cmp dword [rbx+Client.state], SEND_NEXT
+    jne .room
+    mov rcx, [rbx+Client.left]
+    cmp rcx, Q4_PENDING - Q4_EVENT
+    ja close_client
+    mov rsi, [rbx+Client.tx]
+    rep movsb
+    mov rax, [r15+Q4Slot.wire]
+    mov [rbx+Client.tx], rax
+.room:
+    cmp dword [r15+Q4Slot.stream], 1
+    jne .started
+    mov dword [r15+Q4Slot.stream], 2
+    push rdi
+    mov eax, 201
+    xor edi, edi
+    syscall
+    pop rdi
+    mov [r15+Q4Slot.created], rax
+    call sse_headers
+.started:
+    mov rax, [r15+Q4Slot.created]
+    mov [created], rax
+    mov eax, [r15+Q4Slot.usage]
+    mov [include_usage], eax
+    mov rcx, [r15+Q4Slot.nstop]
+    mov [stop_count], rcx
+    lea rax, [r15+Q4Slot.stops]
+    xor edx, edx
+.restore:
+    cmp rdx, rcx
+    jae .scan
+    mov [stops+rdx*8], rax
+    add rax, J_SIZE
+    inc edx
+    jmp .restore
+.scan:
+    mov qword [emitted], 0
+    push rdi
+    call scan_stops
+    pop rdi
+    jnc .checked
+    mov dword [finished], 1
+.checked:
+    cmp dword [finished], 0
+    je .event
+    mov rax, [raw_len]
+    mov [safe_end], rax
+.event:
+    call open_chunk
+    call content_event
+    cmp dword [finished], 0
+    jne .finish
+    call seal_chunk
+    mov rdx, rdi
+    mov rdi, [r15+Q4Slot.raw]
+    mov rax, [emitted]
+    lea rsi, [rdi+rax]
+    mov rcx, [raw_len]
+    sub rcx, rax
+    cmp rcx, Q4_CARRY
+    ja fatal
+    mov [r15+Q4Slot.length], rcx
+    rep movsb
+    mov rdi, rdx
+    mov eax, SEND_NEXT
+    cmp rdi, [r15+Q4Slot.wire]
+    je .ret
+    jmp .send
+.finish:
+    call finish_events
+    mov eax, SEND_FINAL
+.send:
+    mov rsi, [r15+Q4Slot.wire]
+    jmp queue_bytes
 .ret:
     ret

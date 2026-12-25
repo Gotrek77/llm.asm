@@ -114,7 +114,7 @@ especially with a slow worker. Queued requests remain subject to
 `--queue-timeout-ms` even when a slot is free. The server still sends
 at most N BEGIN commands between STEPs while jobs are live, including
 rejected prompts. A completed response owns its slot until the last write
-drains or the client disconnects. Each admitted request reserves up to
+drains or the client disconnects. Each buffered request reserves up to
 `max_tokens * 7 * 4096 + 8192` bytes of virtual memory for raw and
 JSON-escaped output (about 56 MiB at 2048 tokens). A failed reservation
 returns HTTP 503 before the request reaches the engine.
@@ -141,12 +141,28 @@ curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
 
 The prompt is one nonempty user turn without NUL bytes. The engine applies
 its no-thinking template. Generation is greedy, with `max_tokens` 1–2048
-(default 64), optional `temperature: 0` and optional `stream: false`.
-Chat, streaming, stop strings, other fields, duplicate keys and requests
-exceeding the engine context return HTTP 400. A mismatched model returns
-404. A TCP reset cancels active work after the current command drains.
+(default 64) and optional `temperature: 0`. Omit `stream` or set it to
+`false` for one JSON response. Chat, unsupported fields, duplicate keys
+and requests exceeding the engine context return HTTP 400. A mismatched
+model returns 404. A TCP reset cancels active work after the current command drains.
 A write-half close still permits delivery. Wait for `q4_ready 1` in
 `/metrics` before benchmarking.
+
+For incremental text, add `"stream":true` to the completion request
+and use `curl -N`. After the engine accepts the prompt, each STEP can
+produce a `text/event-stream` event. A finish event reports `length` or
+`stop`. Set `"stream_options":{"include_usage":true}` for a usage event
+before `data: [DONE]`. Only streaming requests accept these options
+and `stop` (one string or an array of one to four strings, each 1 to
+256 UTF-8 bytes). The server holds incomplete UTF-8 and possible stop
+prefixes across pieces. A match omits the stop and cancels a live slot.
+Usage counts generated pieces, including those that completed the stop.
+
+Each stream reserves 4,354 raw bytes and 128 KiB of socket output.
+If unsent bytes leave too little room for the next worst-case event,
+the server closes that connection without a terminator and cancels any
+remaining work. Other slots keep advancing. Treat a missing `[DONE]` as
+an incomplete response.
 
 Run the smoke client **instead of** starting the server manually:
 
@@ -160,8 +176,8 @@ For a closed-loop benchmark, append `--goodput-ms 2000 --clients 16
 --requests 128 --slots 4` to the smoke command. The engine must support
 the selected slot count. Each client sends another counting prompt after its
 previous response, capped at 32 output tokens per request. The run starts
-after engine readiness, without a warmup. The server returns complete
-responses, so the deadline is for the whole HTTP exchange, not the first token.
+after engine readiness, without a warmup. The benchmark uses buffered
+responses, so the deadline covers the whole HTTP exchange.
 
 `goodput_rps` counts successful responses within the deadline per wall second.
 The denominator includes late and failed attempts. `p95_e2e_ms` uses successful
