@@ -112,7 +112,7 @@ live job, the server can always fill the second slot without this delay.
 This spreads new prompt work across rounds. It can increase queue time,
 especially with a slow worker. Queued requests remain subject to
 `--queue-timeout-ms` even when a slot is free. The server still sends
-at most N BEGIN commands between STEPs while jobs are live, including
+at most N BEGIN commands between STEPs while jobs can advance, including
 rejected prompts. A completed response owns its slot until the last write
 drains or the client disconnects. Each buffered request reserves up to
 `max_tokens * 7 * 4096 + 8192` bytes of virtual memory for raw and
@@ -159,10 +159,24 @@ prefixes across pieces. A match omits the stop and cancels a live slot.
 Usage counts generated pieces, including those that completed the stop.
 
 Each stream reserves 4,354 raw bytes and 128 KiB of socket output.
-If unsent bytes leave too little room for the next worst-case event,
-the server closes that connection without a terminator and cancels any
-remaining work. Other slots keep advancing. Treat a missing `[DONE]` as
-an incomplete response.
+By default, the server uses STEP for compatibility with older engines.
+If the next worst-case event no longer fits, the server closes the
+connection without a terminator and cancels any remaining work.
+
+Add `--q4-flow-control` to **q4-server** with an engine that supports
+[per-slot grants](../../kernels/sm86/qwen35-moe/README.md#backpressure-on-individual-slots).
+There is no protocol negotiation. The server parks a stream on the first
+partial or blocked write. It keeps the slot and its KV state, and grants
+another round only after the pending bytes drain. This bounds pending
+output to one round per stream. The `q4_parked_mask` metric shows the
+slots withheld at the last scheduling decision.
+
+Only runnable slots count toward refill pacing. If all live slots are
+parked, the server can still admit work in free slots. Otherwise it waits
+in epoll for socket progress, new requests or a timeout. A reset or more
+than 60 seconds without write progress closes the stalled stream and
+cancels live work. Other slots cannot extend that deadline. Treat a
+missing `[DONE]` as an incomplete response in either mode.
 
 Run the smoke client **instead of** starting the server manually:
 
@@ -198,7 +212,11 @@ kernel execution. Non-streaming responses have no client-visible TTFT.
 
 `make test-q4` exercises all four widths with a CPU peer. It fills the
 slots, resets queued and active clients, checks FIFO refill under repeated
-context errors and verifies each response. To run the same checks against
+context errors and verifies each response. The Linux loopback test fills
+two TCP send queues, checks the grants seen by the peer, resets one
+reader and verifies reuse. It drains the other stream and checks every
+piece, usage and `[DONE]`. It also checks default overflow cancellation.
+To run the same checks against
 the companion engine's NASM scheduler, build its multi-slot CPU fixture
 with `make -C "$K" test-slots` and run
 `python3 -B "$H/test_q4.py" "$H/build/q4-server" "$K/build/slot-fixture"`.
@@ -211,7 +229,12 @@ to keep the slot count and protocol in sync.
 Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
 BEGIN (1) adds a u32 generation limit followed by the counted prompt.
 STEP (2) advances all live slots; CANCEL (3) releases one. Both have
-zero byte count. Replies reuse the 16-byte header from engine ABI v1:
+zero byte count. With `--q4-flow-control`, the server replaces each STEP
+with the triple `(5, 0, 4)` followed by a little-endian u32 readiness mask.
+Only set bits can advance or retire in that round. A parked slot stays
+in the ACK live mask. The server sends no STEP for an empty grant.
+
+Replies reuse the 16-byte header from engine ABI v1:
 TOKEN has the slot index as ID and one decoded piece as payload.
 An ACK at startup and after each command carries the live bitmask as ID.
 Only BEGIN ACK has a payload: u32 prompt tokens, zero for context overflow.

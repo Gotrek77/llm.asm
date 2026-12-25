@@ -3,6 +3,7 @@
 %define Q4_BEGIN 1
 %define Q4_STEP 2
 %define Q4_CANCEL 3
+%define Q4_MASKED_STEP 5
 %define Q4_INITIAL_FILL -1
 %define Q4_REFILL_STEPS 4
 ; One new piece, up to 255 bytes of partial stop and 3 of UTF-8.
@@ -34,6 +35,7 @@ alignb 8
 q4_slots: resb Q4_MAX_SLOTS * Q4Slot_size
 q4_count_arg: resq 1
 q4_live: resq 1
+q4_parked: resq 1
 q4_peak_live: resq 1
 q4_paired: resq 1
 q4_cancels: resq 1
@@ -42,6 +44,8 @@ q4_overtakes: resq 1
 q4_max_overtakes: resd 1
 q4_target: resd 1
 q4_seen: resd 1
+q4_flow_control: resd 1
+q4_grant: resd 1
 q4_starts: resd 1
 q4_refill_wait: resd 1
 
@@ -228,6 +232,7 @@ q4_detach:
 ; Prioritize cancellation, then admission, then one mixed scheduling round.
 ; CF clear: q4_target can accept a queued request.
 q4_available:
+    xor r8d, r8d
     mov ecx, [q4_slot_count]
     dec ecx
     mov edx, -1
@@ -236,6 +241,13 @@ q4_available:
     mov rax, [rdi+Q4Slot.client]
     test rax, rax
     jz .vacant
+    cmp dword [rax+Client.state], SEND_NEXT
+    jne .final
+    cmp dword [q4_flow_control], 0
+    je .next
+    bts r8d, ecx
+    jmp .next
+.final:
     cmp dword [rax+Client.state], SEND_FINAL
     jne .next
     bt [q4_live], ecx
@@ -248,9 +260,12 @@ q4_available:
 .next:
     dec ecx
     jns .scan
+    mov [q4_parked], r8
+    mov eax, [q4_live]
+    xor eax, r8d
+    mov [q4_grant], eax
     test edx, edx
     js .full
-    mov eax, [q4_live]
     test eax, eax
     jnz .running
     mov dword [q4_starts], 0
@@ -289,7 +304,7 @@ q4_available:
     ret
 
 q4_step:
-    cmp dword [q4_live], 0
+    cmp dword [q4_grant], 0
     je .ret
     mov dword [q4_starts], 0
     mov eax, Q4_STEP
@@ -377,6 +392,17 @@ q4_command:
     mov [ipc_tx+4], ecx
     mov dword [ipc_tx+8], 0
     mov edx, 12
+    cmp eax, Q4_STEP
+    jne .other
+    cmp dword [q4_flow_control], 0
+    je engine_send
+    mov dword [ipc_tx], Q4_MASKED_STEP
+    mov dword [ipc_tx+8], 4
+    mov eax, [q4_grant]
+    mov [ipc_tx+12], eax
+    mov edx, 16
+    jmp engine_send
+.other:
     cmp eax, Q4_BEGIN
     jne engine_send
     mov ecx, [prompt_len]
@@ -401,7 +427,7 @@ q4_reply:
     jne fatal
     cmp rcx, [q4_slot_count]
     jae fatal
-    bt [q4_live], ecx
+    bt [q4_grant], ecx
     jnc fatal
     bts [q4_seen], ecx
     jc fatal
@@ -486,9 +512,12 @@ q4_ack:
 .gone:
     ret
 .step:
+    ; Only granted slots may change membership in the live mask.
     mov rax, rcx
-    or rax, rsi
-    cmp rax, rsi
+    xor rax, rsi
+    mov edx, [q4_grant]
+    or rax, rdx
+    cmp rax, rdx
     jne fatal
     cmp dword [q4_refill_wait], 0
     jle .retired
@@ -500,6 +529,7 @@ q4_ack:
     mov dword [q4_refill_wait], Q4_REFILL_STEPS
 .commit:
     mov [q4_live], ecx
+    mov esi, [q4_grant]
     xor eax, eax
     xchg eax, [q4_seen]
     lea edx, [rax-1]
@@ -507,7 +537,6 @@ q4_ack:
     jz .clients
     inc qword [q4_paired]
 .clients:
-    ; Visit the pre-STEP mask, including every slot retired by this ACK.
     bsf ecx, esi
     btr esi, ecx
     call q4_slot
@@ -565,8 +594,7 @@ q4_progress:
 .ret:
     ret
 
-; STEP advances all live slots. A backlogged socket must neither hold up
-; the next round nor let a partial write be overwritten.
+; Legacy STEP can produce another piece during a partial write.
 q4_stream:
     mov rdi, [r15+Q4Slot.wire]
     cmp dword [rbx+Client.state], SEND_NEXT

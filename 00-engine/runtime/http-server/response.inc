@@ -139,6 +139,7 @@ get_response:
     metric 'client_aborts_total',aborted
 %ifdef Q4_HTTP
     metric 'q4_live_mask',q4_live
+    metric 'q4_parked_mask',q4_parked
     metric 'q4_peak_live',q4_peak_live
     metric 'q4_paired_steps_total',q4_paired
     metric 'q4_cancels_total',q4_cancels

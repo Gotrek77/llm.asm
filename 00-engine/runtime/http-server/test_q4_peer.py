@@ -5,10 +5,15 @@ import sys
 import time
 
 assert sys.argv[1:3] == ["--slot-http", "--no-think"]
+args = sys.argv[3:]
+trace = None
+if args[:1] == ["--trace-grants"]:
+    trace = open(args[1], "wb", buffering=0)
+    args = args[2:]
 slots = 2
-if sys.argv[3:]:
-    assert len(sys.argv) == 5 and sys.argv[3] == "--slots"
-    slots = int(sys.argv[4])
+if args:
+    assert len(args) == 2 and args[0] == "--slots"
+    slots = int(args[1])
     assert slots in (2, 4, 8, 16)
 reader = sys.stdin.buffer
 writer = sys.stdout.buffer
@@ -24,15 +29,16 @@ def frame(kind, slot, data=b""):
 
 ack = b""
 while True:
-    frame(0x1104, sum(1 << s for s in live), ack)
+    live_mask = sum(1 << s for s in live)
+    frame(0x1104, live_mask, ack)
     writer.flush()
     header = reader.read(12)
     if not header:
         break
     op, slot, size = struct.unpack("<III", header)
     ack = b""
-    assert slot < slots and (op == 1 or size == 0)
-    if not live or op == 2:
+    assert slot < slots
+    if not live or op in (2, 5):
         starts = 0
     if op == 1:
         starts += 1
@@ -43,7 +49,7 @@ while True:
         accepted = size + limit <= 4096
         ack = struct.pack("<I", size if accepted else 0)
         if accepted:
-            if refill_steps is not None and len(live) >= 2:
+            if trace is None and refill_steps is not None and len(live) >= 2:
                 if refill_steps == 0 and starts > 1:
                     assert starts <= max(1, slots // 4), ("oversized refill group", starts)
                 else:
@@ -55,13 +61,24 @@ while True:
                 pieces[slot] = iter([b'A"\xf0', b'\x9f', b'\x98\x80ST', b'OP!', b'tail'])
             if prompt == b"partial":
                 pieces[slot] = iter([b'X\xe2', b'\x82'])
-            piece = bytes(4096) if prompt == b"pressure" else prompt[:1]
-            live[slot] = (piece, limit)
-    elif op == 2:
+            if prompt == b"pressure":
+                pieces[slot] = (f"{n:04d}".encode() + bytes(4092) for n in range(limit, 0, -1))
+            live[slot] = (prompt[:1], limit)
+    elif op in (2, 5):
+        if trace is None:
+            assert (op, slot, size) == (2, 0, 0)
+            grant = live_mask
+        else:
+            assert (op, slot, size) == (5, 0, 4)
+            grant, = struct.unpack("<I", reader.read(4))
+            assert grant and not grant & ~live_mask, (live_mask, grant)
+            trace.write(struct.pack("<II", live_mask, grant))
         time.sleep(.002)
         if refill_steps is not None:
             refill_steps += 1
         for s, (piece, left) in reversed(list(live.items())):
+            if not grant & (1 << s):
+                continue
             data = next(pieces[s], None) if s in pieces else piece
             if data is not None:
                 frame(0x1102, s, data)
@@ -72,7 +89,7 @@ while True:
             else:
                 live[s] = (piece, left - 1)
     else:
-        assert op == 3
+        assert op == 3 and size == 0
         del live[slot]
     if not live:
         refill_steps = None

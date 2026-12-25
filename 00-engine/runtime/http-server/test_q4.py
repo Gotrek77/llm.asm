@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from q4_smoke import HOST, TEXT, completion, launch, measure, request, smoke, wait_metric
@@ -23,6 +24,7 @@ def bad_cli(*args):
 
 bad_cli("--host", "0.0.0.0")
 bad_cli("--q4-slots")
+bad_cli("--q4-flow-control", "--q4-flow-control")
 bad_cli("--q4-max-overtakes")
 bad_cli("--q4-max-overtakes", "1", "--q4-max-overtakes", "2")
 for value in ("", "0", "-1", "48", "2x", "4294967297"):
@@ -214,6 +216,63 @@ def reset(client):
     client.close()
 
 
+def flow_control():
+    limit = 512
+    with ExitStack() as stack:
+        log = Path(stack.enter_context(TemporaryDirectory())) / "grants"
+        command = [*cmd[:2], str(byte_peer), *cmd[3:], "--q4-slots", "4",
+                   "--engine-arg", "--trace-grants", "--engine-arg", str(log),
+                   "--q4-flow-control"]
+        port = stack.enter_context(launch(command))
+
+        def stall(mask):
+            client = HTTPConnection(HOST, port, timeout=30)
+            stack.callback(client.close)
+            client.connect()
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            body = dict(completion("pressure", limit), stream=True,
+                        stream_options={"include_usage": True})
+            client.request("POST", TEXT, json.dumps(body))
+            stats = wait_metric(port, "q4_parked_mask", timeout=30, minimum=mask)
+            assert stats["q4_live_mask"] == stats["q4_parked_mask"] == mask, stats
+            return client, stats["completion_tokens_total"]
+
+        def grants():
+            return list(struct.iter_unpack("<II", log.read_bytes()))
+
+        slow, first = stall(1)
+        victim, both = stall(3)
+        assert 0 < first < limit and 0 < both - first < limit, (first, both)
+        expected = [(1, 1)] * first + [(3, 2)] * (both - first)
+        time.sleep(.1)
+        assert request(port, "/health")["status"] == "ok"
+        assert grants() == expected, "parked streams must not step"
+
+        # The first retirement starts the refill delay. No runnable slot
+        # remains to count it down, so the next request must still start.
+        for prompt in ("fast", "next"):
+            check(submit(stack, port, prompt, 4), prompt, 4)
+            expected += [(7, 4)] * 4
+        assert grants() == expected
+        reset(victim)
+        stats = wait_metric(port, "q4_cancels_total")
+        assert stats["q4_live_mask"] == stats["q4_parked_mask"] == 1, stats
+        check(submit(stack, port, "reuse", 3), "reuse", 3)
+        expected += [(3, 2)] * 3
+        assert grants() == expected
+
+        response = slow.getresponse()
+        assert response.status == 200 and response.chunked
+        text = finish(response, "length", limit)
+        assert text == "".join(f"{n:04d}" + "\0" * 4092 for n in range(limit, 0, -1))
+        assert grants() == expected + [(1, 1)] * (limit - first)
+        stats = request(port, "/metrics")
+        assert stats["q4_live_mask"] == stats["q4_parked_mask"] == 0, stats
+        assert stats["client_aborts_total"] == stats["q4_cancels_total"] == 1, stats
+        print(f"Flow control: parked after {first} and {both-first} pieces, "
+              f"peer grants, reset, reuse and all {limit} SSE pieces passed", flush=True)
+
+
 def bounded_dispatch():
     with launch(cmd + ["--q4-max-overtakes", "2"]) as port, ExitStack() as stack:
         blockers = [submit(stack, port, name, 2048) for name in ("left", "right")]
@@ -324,6 +383,7 @@ def refill_during_decode(port, width, vacancies):
         print(f"{width} slots: paced refill while decoders remain live passed")
 
 
+flow_control()
 bounded_dispatch()
 queue_deadline(cmd + ["--q4-max-overtakes", "1"], 2)
 
