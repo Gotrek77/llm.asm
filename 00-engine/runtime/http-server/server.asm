@@ -36,6 +36,10 @@ struc Client
  .chunk_state: resd 1
  .expect: resd 1
  .keep: resd 1
+%ifdef Q4_HTTP
+ .budget: resd 1
+ .bypasses: resd 1
+%endif
  .pad2: resd 1
  .length_field: resq 1
  .chunk_field: resq 1
@@ -66,12 +70,13 @@ endstruc
 section .rodata
 %ifdef Q4_HTTP
 %define Q4_MAX_SLOTS 16
+opt_overtakes: db '--q4-max-overtakes',0
 opt_q4_slots: db '--q4-slots',0
 q4_slots_opt: db '--slots',0
 q4_stream_opt: db '--slot-stream',0
 q4_option: db '--slot-http',0
 q4_no_think: db '--no-think',0
-usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--engine-arg ARG]... [--port 0..65535]',10
+usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--q4-max-overtakes 1..47] [--engine-arg ARG]... [--port 0..65535]',10
 %else
 usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535]',10
 %endif
@@ -165,6 +170,7 @@ _start:
     option opt_engine_arg,.engine_arg
 %ifdef Q4_HTTP
     option opt_q4_slots,.q4_slots
+    option opt_overtakes,.overtakes
 %endif
     option opt_model,.model
     option opt_template,.template
@@ -181,6 +187,19 @@ _start:
     mov [engine_path], rbp
     jmp .pair
 %ifdef Q4_HTTP
+.overtakes:
+    cmp dword [q4_max_overtakes], 0
+    jne bad_cli
+    mov rdi, rbp
+    call strlen
+    mov rsi, rax
+    call unsigned
+    test rax, rax
+    jz bad_cli
+    cmp rax, CLIENTS
+    jae bad_cli
+    mov [q4_max_overtakes], eax
+    jmp .pair
 .q4_slots:
     cmp qword [q4_count_arg], 0
     jne bad_cli

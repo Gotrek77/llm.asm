@@ -22,6 +22,10 @@ def bad_cli(*args):
 
 bad_cli("--host", "0.0.0.0")
 bad_cli("--q4-slots")
+bad_cli("--q4-max-overtakes")
+bad_cli("--q4-max-overtakes", "1", "--q4-max-overtakes", "2")
+for value in ("", "0", "-1", "48", "2x", "4294967297"):
+    bad_cli("--q4-max-overtakes", value)
 bad_cli("--q4-slots", "4", "--q4-slots", "8")
 bad_cli("--engine-arg", "--slots")
 bad_cli("--engine-arg", "--slot-stream")
@@ -121,11 +125,55 @@ def queue_deadline(command, width):
         print(f"{width} slots: queue deadline {elapsed:.3f}s, 503 + Retry-After, peers and retry passed")
 
 
-def pressure(port, width):
-    def reset(client):
-        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-        client.close()
+def reset(client):
+    client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    client.close()
 
+
+def bounded_dispatch():
+    with launch(cmd + ["--q4-max-overtakes", "2"]) as port, ExitStack() as stack:
+        blockers = [submit(stack, port, name, 2048) for name in ("left", "right")]
+        stats = wait_metric(port, "q4_live_mask", minimum=3)
+
+        def enqueue(body):
+            nonlocal stats
+            client = HTTPConnection(HOST, port, timeout=15)
+            stack.callback(client.close)
+            client.request("POST", TEXT, body)
+            before = stats["http_requests_total"]
+            for probe in range(1, 21):
+                stats = request(port, "/metrics")
+                if stats["http_requests_total"] == before + probe + 1:
+                    return client
+            raise AssertionError("request did not reach the queue")
+
+        first = enqueue(json.dumps(completion("first", 128)))
+        default = enqueue(rb'{"prompt":"B\u0022"}')
+        dropped = enqueue(json.dumps(completion("drop", 1)))
+        short = enqueue(rb'{"prompt":"C","max_\u0074okens":12}')
+        tied = enqueue(json.dumps(completion("D", 12)))
+        tail = enqueue(json.dumps(completion("E", 13)))
+        reset(dropped)
+        assert request(port, "/health")["status"] == "ok"
+        reset(blockers[1])
+
+        # One vacancy: both shorter jobs pass both older tickets, then
+        # both older tickets are protected, even after the first leaves.
+        jobs = [(short, "C", 12), (tied, "D", 12), (first, "first", 128),
+                (default, 'B"', 64), (tail, "E", 13)]
+        for i, job in enumerate(jobs):
+            ready = select.select([c.sock for c, _, _ in jobs[i:]], [], [], 15)[0]
+            assert ready == [job[0].sock], (i, ready)
+            check(*job)
+        stats = request(port, "/metrics")
+        assert stats["q4_overtakes_total"] == 4 and stats["q4_cancels_total"] == 1, stats
+        reset(blockers[0])
+        wait_metric(port, "q4_cancels_total", minimum=2)
+        check(submit(stack, port, "retry", 1), "retry", 1)
+        print("Bounded shortest first: stable ties, two protected waiters and reset passed")
+
+
+def pressure(port, width):
     with ExitStack() as stack:
         full = (1 << width) - 1
         peers = fill(stack, port, width - 1)
@@ -191,6 +239,9 @@ def refill_during_decode(port, width, vacancies):
             check(*peer)
         print(f"{width} slots: paced refill while decoders remain live passed")
 
+
+bounded_dispatch()
+queue_deadline(cmd + ["--q4-max-overtakes", "1"], 2)
 
 for width, vacancies in ((4, 1), (8, 3)):
     with launch(cmd + ["--q4-slots", str(width)]) as port:

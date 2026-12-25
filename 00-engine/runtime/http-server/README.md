@@ -89,8 +89,19 @@ to select 2, 4, 8 or 16 slots. The engine must support `--slot-http`
 and the selected `--slots N`. Omit `--q4-slots` for the original two-slot
 engine. The server then omits `--slots` from the child command.
 
-The server admits complete requests in FIFO order. Cancellations take
-priority. From idle, the server can fill all N slots immediately. When
+By default the server admits complete requests in FIFO order. Set
+`--q4-max-overtakes N` (1 to 47) to prefer the smallest requested
+`max_tokens` (default 64) among queued jobs. Equal limits stay in FIFO
+order. Each time a younger request dispatches, every older waiter it
+passed uses one of its N overtakes. Once a waiter reaches N, no later
+ticket can pass it. This bounds bypasses, not elapsed time. The limit
+estimates decode work only. Prompt cost and early EOS can change actual
+runtime. The server parses a scratch copy at enqueue to read the limit.
+Validation still runs at dispatch, and a rejected dispatch counts.
+`q4_overtakes_total` counts the individual tickets passed. Timeouts
+still follow arrival order. Cancellations take priority.
+
+From idle, the server can fill all slots immediately. When
 a STEP retires a request, the remaining jobs get four more STEPs before
 the next admission if at least two jobs are still live. Other completions
 during those four STEPs do not extend the wait. A refill admits up to

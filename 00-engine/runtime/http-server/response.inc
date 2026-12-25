@@ -143,6 +143,7 @@ get_response:
     metric 'q4_paired_steps_total',q4_paired
     metric 'q4_cancels_total',q4_cancels
     metric 'q4_ready',q4_ready
+    metric 'q4_overtakes_total',q4_overtakes
 %endif
     jmp small_response
 

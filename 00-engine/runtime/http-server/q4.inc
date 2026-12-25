@@ -28,6 +28,8 @@ q4_peak_live: resq 1
 q4_paired: resq 1
 q4_cancels: resq 1
 q4_ready: resq 1
+q4_overtakes: resq 1
+q4_max_overtakes: resd 1
 q4_target: resd 1
 q4_seen: resd 1
 q4_starts: resd 1
@@ -89,6 +91,82 @@ q4_validate:
     mov eax, 400
     ret
 
+; JSON unescapes in place. Use the prompt scratch (BEGIN already owns a
+; copy in ipc_tx) so dispatch can validate the original body as usual.
+q4_queue_budget:
+    mov dword [rbx+Client.bypasses], 0
+    mov dword [rbx+Client.budget], MAX_GEN+1
+    mov rsi, [rbx+Client.header]
+    lea rsi, [rbx+Client.input+rsi]
+    mov rcx, [rbx+Client.body]
+    mov edi, prompt
+    rep movsb
+    mov edi, prompt
+    mov rsi, [rbx+Client.body]
+    call json_parse
+    test rax, rax
+    jz .ret
+    cmp byte [rax+J_TYPE], '{'
+    jne .ret
+    call token_budget
+    mov [rbx+Client.budget], eax
+.ret:
+    ret
+
+; The oldest capped ticket is a barrier. No younger job can pass it,
+; even if several other long jobs ahead of it also reached the cap.
+; rbx starts at the FIFO head, whose deadline is the earliest.
+q4_select:
+    mov r8d, [q4_max_overtakes]
+    mov rdx, -1
+    mov edi, clients
+.barrier:
+    cmp dword [rdi+Client.state], QUEUED
+    jne .next
+    cmp [rdi+Client.bypasses], r8d
+    jb .next
+    cmp [rdi+Client.ticket], rdx
+    cmovb rdx, [rdi+Client.ticket]
+.next:
+    add rdi, Client_size
+    cmp rdi, clients_end
+    jb .barrier
+
+    mov edi, clients
+.shortest:
+    cmp dword [rdi+Client.state], QUEUED
+    jne .skip
+    mov rcx, [rdi+Client.ticket]
+    cmp rcx, rdx
+    ja .skip
+    mov eax, [rdi+Client.budget]
+    cmp eax, [rbx+Client.budget]
+    jb .take
+    ja .skip
+    cmp rcx, [rbx+Client.ticket]
+    jae .skip
+.take:
+    mov rbx, rdi
+.skip:
+    add rdi, Client_size
+    cmp rdi, clients_end
+    jb .shortest
+
+    mov rcx, [rbx+Client.ticket]
+    mov edi, clients
+.charge:
+    cmp dword [rdi+Client.state], QUEUED
+    jne .advance
+    cmp [rdi+Client.ticket], rcx
+    jae .advance
+    inc dword [rdi+Client.bypasses]
+    inc qword [q4_overtakes]
+.advance:
+    add rdi, Client_size
+    cmp rdi, clients_end
+    jb .charge
+    ret
+
 q4_detach:
     mov edi, q4_slots
     mov ecx, [q4_slot_count]
@@ -113,7 +191,7 @@ q4_detach:
     ret
 
 ; Prioritize cancellation, then admission, then one mixed scheduling round.
-; CF clear: q4_target can accept the oldest queued request.
+; CF clear: q4_target can accept a queued request.
 q4_available:
     mov ecx, [q4_slot_count]
     dec ecx
