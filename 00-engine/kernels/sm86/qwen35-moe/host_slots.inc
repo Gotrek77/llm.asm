@@ -36,6 +36,10 @@ alignb 8
 slot_left: resq SLOT_MAX
 slot_token: resd SLOT_MAX
 slot_prompt: resd SLOT_MAX
+slot_quota: resq 1
+slot_policy: resd 2
+slot_stops: resd SLOT_MAX*8
+slot_nstop: resd SLOT_MAX
 %define SLOT_IDS 65536
 slot_ids: resd SLOT_MAX*SLOT_IDS
 %ifdef SERVE_REPLAY
@@ -241,6 +245,8 @@ slot_read:
     je slot_begin
     cmp dword [slot_req],5
     je slot_ready
+    cmp dword [slot_req],6
+    je slot_policy_begin
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
@@ -285,6 +291,29 @@ slot_reject:
     js usage_error
     jmp slot_done
 
+; ID stream only. Consume the fixed prefix first so a bad stop count
+; drains just this frame. Never overwrite a busy slot's policy.
+slot_policy_begin:
+    cmp byte [slots_on],1
+    jne slot_discard
+    cmp dword [slot_req+8],8
+    jbe slot_discard
+    mov edi,slot_policy
+    mov esi,8
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+    sub dword [slot_req+8],8
+    mov eax,[slot_policy]
+    test eax,eax
+    jz slot_discard
+    cmp eax,SLOT_IDS
+    ja slot_discard
+    mov [slot_quota],rax
+    cmp dword [slot_policy+4],8
+    ja slot_discard
+    jmp slot_begin.check
+
 %ifdef Q4_SLOT_SAMPLE
 slot_seeded_begin:
     cmp dword [temperature],0
@@ -308,11 +337,29 @@ slot_begin:
     jae slot_discard
 .length:
 %endif
+    mov rax,[gen_count]
+    mov [slot_quota],rax
+    mov dword [slot_policy+4],0
+.check:
     mov edi,[slot_req+4]
     cmp edi,[slot_count]
     jae slot_discard
     bt [slot_live],edi
     jc slot_discard
+    mov esi,[slot_policy+4]
+    mov [slot_nstop+rdi*4],esi
+    test esi,esi
+    jz .prompt
+    shl esi,2
+    cmp esi,[slot_req+8]
+    jae slot_discard
+    sub [slot_req+8],esi
+    shl edi,5
+    add edi,slot_stops
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+.prompt:
     mov esi,[slot_req+8]
     test esi,esi
     jz slot_reject
@@ -354,7 +401,7 @@ slot_begin:
     jz slot_reject
     cmp rdx,SLOT_IDS
     ja slot_reject
-    mov rax,[gen_count]
+    mov rax,[slot_quota]
     mov rcx,rdx
     add rcx,rax
     jc slot_reject
@@ -373,7 +420,7 @@ slot_begin:
     pop r8
     jc slot_reject
     mov rdx,[processed]
-    mov rax,[gen_count]
+    mov rax,[slot_quota]
 %endif
     mov edi,[slot_current]
     mov [slot_left+rdi*8],rax
@@ -402,7 +449,7 @@ slot_begin:
     mov rdi,[slot_arena]
     mov esi,[slot_current]
     mov edx,[processed]
-    mov ecx,[gen_count]
+    mov ecx,[slot_quota]
     dec ecx
     call sb_admit
     test rax,rax
@@ -744,6 +791,19 @@ slot_emit:
     mov edi,[slot_current]
     cmp eax,[tok_end]
     je .retire
+    mov ecx,[slot_nstop+rdi*4]
+    test ecx,ecx
+    jz .send
+    mov edx,edi
+    shl edx,5
+    add edx,slot_stops
+.stop:
+    dec ecx
+    cmp eax,[rdx+rcx*4]
+    je .retire
+    test ecx,ecx
+    jnz .stop
+.send:
     mov [slot_token+rdi*4],eax
 %ifdef Q4_HTTP
     cmp byte [slots_on],2

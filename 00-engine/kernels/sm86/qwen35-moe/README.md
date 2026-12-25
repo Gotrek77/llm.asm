@@ -510,7 +510,7 @@ also checks K and V addresses as 16 slots grow in different orders.
 Write little-endian u32 triples (operation, zero-based slot, payload length).
 Use a slot below the configured count for every command, including STEP.
 BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) runs
-one scheduler round. CANCEL (3) releases one. Only BEGIN commands take a payload.
+one scheduler round. CANCEL (3) releases one. STEP and CANCEL take no payload.
 Graph initialization caps max-seq at 65,536. Admission also checks the
 65,536-ID slot capacity and requires prompt plus generation to fit max-seq.
 A rejected command emits (0xfffffffe, requested slot) before the normal
@@ -526,6 +526,21 @@ Run `make test-slots` for the CPU fixture. For real weights run
 Insert `compare-prefill` before the engine path to compare each slot's
 token IDs alone and together, on fresh slots and after reuse. Use
 `--max-seq 4096` and the default 512-token prefill chunk.
+
+For independent output limits and stop IDs on `--slot-stream`, send
+`(6, slot, payload_bytes)` instead of BEGIN. The payload contains a
+limit (1–65,536), a stop count (0–8), that many token IDs and the
+nonempty prompt bytes. Integers are little-endian u32s. For example,
+`struct.pack('<5I', 6, 0, 8 + len(prompt), 32, 0) + prompt` requests
+up to 32 tokens in slot 0. Admission reserves space using that limit
+instead of `-n`. A matching ID retires the slot without emitting the ID,
+just like EOS. BEGIN (1) and BEGIN_SEEDED (4) use `-n` and clear any
+prior stop IDs.
+
+On a sampling worker, opcode 6 uses the same default seed as BEGIN (1):
+the CLI `--seed` value or a fresh seed from `getrandom` if you omit it.
+Opcode 6 has no seed field. It never reuses a seed override from
+BEGIN_SEEDED (4), even when you reuse the same slot.
 
 ### Slot sampling
 

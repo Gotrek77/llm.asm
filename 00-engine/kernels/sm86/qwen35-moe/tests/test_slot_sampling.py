@@ -85,10 +85,18 @@ def exercise(exe):
     steps(16)
     begin(15, b'B')
     steps(16)
+
+    begin(0, b'X', 0)
+    steps(16)
+    live[0] = reference(b'X', 42)[:4]
+    send(6, 0, struct.pack('<II', 4, 0) + b'X')
+    begin(15, b'X')
+    steps(16)
     result = subprocess.run(args + ['--sample'], input=tx, capture_output=True,
                             timeout=10, check=True)
     replies(result.stdout, expected)
     assert b'decode=02 chain=00' in result.stderr
+    print('Opcode 6 used the default seed and its own limit after BEGIN_SEEDED')
 
     greedy = frame(4, 0, b'0000A') + frame(1, 0, b'X') + frame(1, 1, b'Y') + frame(2) * 2
     result = subprocess.run(args, input=greedy, capture_output=True, timeout=10, check=True)
