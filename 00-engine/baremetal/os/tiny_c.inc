@@ -3743,11 +3743,16 @@ tc_parse_local_decl:
 
 .arr_str_init:
     mov r14,[tc_ival]                   ; string offset in data_buf
+    ; Copy the full decoded literal, including embedded NULs, within the array.
+    mov r13d,[tc_data_end]
+    sub r13d,r14d
+    cmp r13d,r12d
+    cmova r13d,r12d
     mov r15,[tc_data_buf]
     add r15,r14                         ; ptr to string bytes
     xor ebx,ebx                         ; byte index
 .as_lp:
-    cmp ebx,r12d
+    cmp ebx,r13d
     jae .as_done
     movzx eax,byte [r15+rbx]
     push rax
@@ -3765,8 +3770,6 @@ tc_parse_local_decl:
     xor esi,esi
     call tc_emit
     inc ebx
-    cmp byte [r15+rbx-1],0
-    je .as_done
     jmp .as_lp
 .as_done:
     call tc_next

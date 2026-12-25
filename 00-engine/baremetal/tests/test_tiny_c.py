@@ -311,6 +311,49 @@ def test_partial_local_initializers():
     print("PASS omitted local elements (int/byte/pointer/string, large array, loop, callbacks)")
 
 
+def test_local_string_embedded_nuls():
+    cases = (
+        (r'"a\0b"', [97, 0, 98, 0]),
+        (r'"\0ab"', [0, 97, 98, 0]),
+        (r'"a\0\0b"', [97, 0, 0, 98, 0]),
+        (r'"ab\0"', [97, 98, 0, 0]),
+        ('""', [0]),
+        ('"ab"', [97, 98, 0]),
+    )
+    for literal, data in cases:
+        sizes = [None, len(data), len(data) + 5]
+        if len(data) > 1:
+            sizes.append(len(data) - 1)
+        for size in sizes:
+            count = len(data) if size is None else size
+            expected = (data + [0] * count)[:count]
+            checks = " || ".join(f"s[{i}] != {byte}" for i, byte in enumerate(expected))
+            code = f"""
+            int main() {{
+                for (int pass = 0; pass < 3; pass++) {{
+                    char s[{'' if size is None else size}] = {literal};
+                    if (sizeof(s) != {count} || {checks}) return 1;
+                    for (int i = 0; i < {count}; i++) s[i] = 85;
+                }}
+                return 0;
+            }}
+            """
+            rc, out, err = run_c(code)
+            assert rc == 0 and main_ret(out) == 0, (literal, size, rc, out, err)
+
+    code = r"""
+    int main() {
+        char a[8] = "a\0" "bc", b[4] = "x\0y";
+        return a[0] != 'a' || a[1] != 0 || a[2] != 'b' || a[3] != 'c'
+            || a[4] != 0 || a[7] != 0 || b[0] != 'x' || b[1] != 0
+            || b[2] != 'y' || b[3] != 0;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+    print("PASS local string embedded NULs (24 layouts, repeated initialization, padding)")
+
+
 def test_nested_initializer_rows():
     cases = [
         ("{{1}, {2}}", [1, 0, 0, 2, 0, 0]),
@@ -682,6 +725,7 @@ if __name__ == "__main__":
     test_arrays_pointers_strings()
     test_global_string_initializers()
     test_partial_local_initializers()
+    test_local_string_embedded_nuls()
     test_nested_initializer_rows()
     test_sparse_global_initializer_rows()
     test_global_initializer_capacity()
