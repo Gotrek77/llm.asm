@@ -717,6 +717,12 @@ or runs cold. A path longer than the node budget runs its suffix cold.
 Node pressure evicts the least recently used leaf. Page pressure prefers
 the oldest leaf that frees a page immediately, falling back to ordinary
 leaf LRU if all leaves are pinned. Live slots retain their references.
+For repeated prefixes interleaved with one-off scans, add
+`-DQ4_RADIX_HOT`. A hit advances that leaf's eviction rank by the number
+of checkpoints actually allocated. Further hits refresh the window
+without accumulating credit. A miss can still displace it, and physical
+page pressure still prefers a leaf that releases storage immediately.
+This can retain a previously hot prefix over a more recent unique one.
 Eviction can also make a tail private without copying it. Cancellation
 returns unused credits and drops slot references. Cached prompts can
 outlive cancellation. Use one process per trust boundary.

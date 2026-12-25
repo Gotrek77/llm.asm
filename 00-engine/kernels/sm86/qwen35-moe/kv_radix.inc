@@ -34,6 +34,9 @@ radix_pages:  resb KV_OWNERS*KV_NBLOCKS*kpage_size
 radix_edges:  resb Q4_RADIX_NODES*kedge_size
 radix_end:    resq 1
 radix_clock:  resq 1
+%ifdef Q4_RADIX_HOT
+radix_window: resq 1
+%endif
 radix_credit: resq 1
 radix_limit:  resq KV_OWNERS
 radix_path:   resq KV_OWNERS        ; root = 0, evicted = -1
@@ -75,6 +78,14 @@ radix_init:
     jb .allocate
 .done:
     mov [radix_end],r12
+%ifdef Q4_RADIX_HOT
+    mov rax,r12
+    sub rax,radix_edges
+    xor edx,edx
+    mov ecx,kedge_size
+    div rcx
+    mov [radix_window],rax
+%endif
     pop r12
     ret
 
@@ -424,6 +435,14 @@ radix_prefill:
     mov [radix_path+r13*8],r12
     inc qword [radix_clock]
     mov rax,[radix_clock]
+%ifdef Q4_RADIX_HOT
+    ; Save starts cold (including reused nodes). A hit buys one real
+    ; cache turnover. Repeated hits refresh the window, never stack it.
+    test ebx,ebx
+    jz .ranked
+    add rax,[radix_window]
+.ranked:
+%endif
     mov [r12+kedge.touched],rax
     mov r15,[r12+kedge.state]
     mov rax,[qmd_pool]
