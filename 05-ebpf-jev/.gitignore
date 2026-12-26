@@ -12,6 +12,7 @@ envs/
 ml/data/
 ml/out/*.pt
 ml/out/*.npy
+!ml/out/gbdt_aux_leaves.npy
 ml/out/parity_vectors.h
 testbed/root.ext4
 testbed/vmlinuz
