@@ -2576,6 +2576,12 @@ tc_parse_unary:
     jmp .sz_end
 .sz_def:
     mov ebx,4
+    cmp dword [tc_tok],TK_STR
+    jne .sz_next
+    ; The lexer just appended the full decoded literal, including its final NUL.
+    mov ebx,[tc_data_end]
+    sub ebx,[tc_ival]
+.sz_next:
     call tc_next
 .sz_end:
     mov edi,')'

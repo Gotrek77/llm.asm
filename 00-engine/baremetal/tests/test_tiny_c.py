@@ -109,6 +109,44 @@ def test_constant_operator_precedence():
     print("PASS constant operator precedence (initializers, array bounds, switch labels)")
 
 
+def test_sizeof_string_literals():
+    cases = (
+        ('""', 1),
+        ('"a"', 2),
+        ('"hello"', 6),
+        (r'"a\0b"', 4),
+        (r'"\0"', 2),
+        (r'"a\n\tb"', 5),
+        ('"ab" "cd"', 5),
+        (r'"a\0" "bc"', 5),
+        ('"' + 'x' * 300 + '"', 301),
+    )
+    for literal, expected in cases:
+        code = f"""
+        char prior[] = "already allocated";
+        int main() {{
+            int size = sizeof({literal});
+            return size != {expected} || sizeof("next") != 5
+                || sizeof(prior) != 18;
+        }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == 0, (literal, expected, rc, out, err)
+
+    code = """
+    int main() {
+        char c = 'a';
+        char a[7];
+        char *p = "hello";
+        return sizeof(char) != 1 || sizeof(int) != 4 || sizeof(c) != 1
+            || sizeof(a) != 7 || sizeof(p) != sizeof(char *) || sizeof(42) != 4;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+    print("PASS sizeof string literals (10 fixtures, escapes, concatenation, existing operands)")
+
+
 def test_control_flow_and_switch():
     code = r"""
     int main() {
@@ -720,6 +758,7 @@ def test_sandbox_safety():
 if __name__ == "__main__":
     test_arithmetic_and_precedence()
     test_constant_operator_precedence()
+    test_sizeof_string_literals()
     test_control_flow_and_switch()
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
