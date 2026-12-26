@@ -2432,6 +2432,18 @@ tc_parse_unary:
     call tc_parse_unary
     call tc_leave_depth
     call tc_rvalue
+    cmp ebx,TY_UCHAR                    ; scalar conversion modulo 256
+    jne .cast_type
+    mov edi,OP_PUSH
+    xor esi,esi
+    call tc_emit
+    mov edi,OP_IMM
+    mov esi,255
+    call tc_emit
+    mov edi,OP_AND
+    xor esi,esi
+    call tc_emit
+.cast_type:
     mov [tc_expr_ty],ebx
     mov dword [tc_is_lval],0
     jmp .done

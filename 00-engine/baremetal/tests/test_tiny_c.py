@@ -147,6 +147,53 @@ def test_sizeof_string_literals():
     print("PASS sizeof string literals (10 fixtures, escapes, concatenation, existing operands)")
 
 
+def test_unsigned_char_casts():
+    values = (-257, -256, -255, -1, 0, 1, 127, 128, 255, 256, 257, 300,
+              65535, 65536, 2147483647, -2147483648)
+    for value in values:
+        expected = value % 256
+        code = f"""
+        int source = {value};
+        int narrow(int x) {{ return (unsigned char)x; }}
+        int main() {{
+            int converted = (unsigned char)source;
+            return converted != {expected} || narrow(source) != {expected}
+                || (unsigned char)({value}) != {expected}
+                || (int)(unsigned char)source != {expected};
+        }}
+        """
+        rc, out, err = run_c(code)
+        assert rc == 0 and main_ret(out) == 0, (value, expected, rc, out, err)
+
+    code = """
+    int calls = 0;
+    int next() { calls++; return 300; }
+    int main() {
+        int value = 5 + (unsigned char)next() * 2;
+        int x = 255;
+        int previous = (unsigned char)x++;
+        return value != 93 || calls != 1 || previous != 255 || x != 256
+            || (unsigned char)(x + 1) != 1;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+
+    code = """
+    char padding[300];
+    char bytes[2] = {17, 23};
+    int main() {
+        unsigned char *p = (unsigned char *)bytes;
+        unsigned char **pp = (unsigned char **)&p;
+        return p[0] != 17 || p[1] != 23 || (*pp)[1] != 23
+            || (char *)p != bytes || (int)300 != 300;
+    }
+    """
+    rc, out, err = run_c(code)
+    assert rc == 0 and main_ret(out) == 0, (rc, out, err)
+    print("PASS unsigned char casts (18 fixtures, boundaries, side effects, pointer controls)")
+
+
 def test_control_flow_and_switch():
     code = r"""
     int main() {
@@ -759,6 +806,7 @@ if __name__ == "__main__":
     test_arithmetic_and_precedence()
     test_constant_operator_precedence()
     test_sizeof_string_literals()
+    test_unsigned_char_casts()
     test_control_flow_and_switch()
     test_recursion_and_forward_calls()
     test_arrays_pointers_strings()
