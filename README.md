@@ -15,6 +15,38 @@ Boots straight onto an RTX 3090 from UEFI with **zero Linux, zero CUDA, zero NVI
 [![X / Twitter](https://img.shields.io/badge/X-@superalesha-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/superalesha)
 [![Sister Repo: weird-silicon](https://img.shields.io/badge/sister%20repo-weird--silicon-ec4899?style=flat-square)](https://github.com/alesha-pro/weird-silicon)
 
+<p>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/1471422729.svg" />
+    <img src="https://mitncpulse.dev/badges/1471422729-light.svg" alt="MITNC Pulse - MITNC-1.0 verified" height="24" />
+  </picture></a>
+  <br />
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/rankings-lang-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/rankings-lang.svg" alt="MITNC Pulse - #1 Most Starred Repo (Assembly)" height="50" />
+  </picture></a>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/weekly-lang-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/weekly-lang.svg" alt="MITNC Pulse - #1 Repository of the Week (Assembly)" height="50" />
+  </picture></a>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/daily-lang-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/daily-lang.svg" alt="MITNC Pulse - #1 Repository of the Day (Assembly)" height="50" />
+  </picture></a>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/rankings-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/rankings.svg" alt="MITNC Pulse - #4 Most Starred Repo (All languages)" height="50" />
+  </picture></a>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/weekly-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/weekly.svg" alt="MITNC Pulse - #2 Repository of the Week (All languages)" height="50" />
+  </picture></a>
+  <a href="https://mitncpulse.dev/#repo/alesha-pro/llm.asm"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://mitncpulse.dev/badges/trending/1471422729/daily-dark.svg" />
+    <img src="https://mitncpulse.dev/badges/trending/1471422729/daily.svg" alt="MITNC Pulse - #2 Repository of the Day (All languages)" height="50" />
+  </picture></a>
+</p>
+
 [Flagship OS](#beyond-the-os-self-evolving-bare-metal-ai) · [Performance](#verified-bare-metal-performance) · [Architecture](#boot-to-gpu-to-app-architecture) · [Quick Start](#quick-start) · [What Else Is in This Repo](#what-else-is-in-this-repo) · [Ecosystem](#ecosystem) · [Contributing](#contributing)
 
 Also check out [**`alesha-pro/weird-silicon`**](https://github.com/alesha-pro/weird-silicon) for 5 more hardware-level AI experiments (H.264 decoder CNNs, Linux MMU page-table fine-tuning, 0-VRAM `LOP3.LUT` SASS nets, GF(2) CRC32 code resurrection, and 7.4 kbps zero-client-AI talking heads) · Follow on X: [**`@superalesha`**](https://x.com/superalesha)
