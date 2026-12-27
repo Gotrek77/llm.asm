@@ -1,4 +1,5 @@
-"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode.
+"""CPU tests. Set NVDISASM to a CUDA 12+ executable for independent decode, and
+NVDISASM_SM120 to one that accepts -b SM120 for the Blackwell forms.
 For the Kepler forms, set NVDISASM_SM37 and PTXAS_SM37 to CUDA 11.4's nvdisasm
 and ptxas, and for the Maxwell forms NVDISASM_SM50 and PTXAS_SM50."""
 import os
@@ -174,7 +175,8 @@ class CodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assemble("@P0 BAR.SYNC.DEFER_BLOCKING 0x0", arch="SM70")
 
-    @unittest.skipUnless(os.environ.get("NVDISASM"), "set NVDISASM for CUDA differential")
+    @unittest.skipUnless(os.environ.get("NVDISASM") or os.environ.get("NVDISASM_SM120"),
+                         "set NVDISASM or NVDISASM_SM120 for CUDA differential")
     def test_nvidia_every_form(self):
         # Encode all forms with distinct legal operands. NVIDIA must decode each
         # and its operand text must independently reproduce every instruction bit.
@@ -182,13 +184,17 @@ class CodecTests(unittest.TestCase):
                       I="0x35", F="-3.5", H="0x2104", L="0xea", N="0x4", O="0x40",
                       K="0x160", J="0x8", T="start", X="UR9", U="UR8", V="UR4",
                       G="R20", E="0x40", M="1.5", W="-1024", Y="start")
-        for arch in ("SM70","SM86","SM89","SM120"):
+        nvdisasm = dict.fromkeys(("SM70","SM86","SM89"), os.environ.get("NVDISASM"))
+        nvdisasm["SM120"] = os.environ.get("NVDISASM_SM120")
+        for arch, executable in nvdisasm.items():
+            if not executable:
+                continue
             with self.subTest(arch=arch):
                 ops = [f.name + " " + f.template.format(**values)
                        for forms in FORMS.values() for f in forms if arch in f.arches]
                 code = assemble("start: " + "\n".join(ops), arch=arch)
                 image = Image(Path("forms.bin"), code, [(0,"forms")], True)
-                differential(image, arch, os.environ["NVDISASM"])
+                differential(image, arch, executable)
 
     def test_volta_sm70_architecture_gate(self):
         # ptxas 12.9 sm_70 Volta Tensor Core HMMA.884 + NVLink strong system ops.

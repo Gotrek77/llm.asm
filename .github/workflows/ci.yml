@@ -146,8 +146,6 @@ jobs:
         run: |
           make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
           make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
-      - name: Verify SM120 (RTX 50xx) kernel encodings
-        run: make -C 00-engine TARGET=nvidia-gb20x TARGET_BIN=bin/nvidia-gb20x verify-sass
       - name: Test SASS codec and instruction hazards
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels
@@ -210,6 +208,9 @@ jobs:
       - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
         working-directory: 00-engine/baremetal
         run: make ehsim-test
+      # Last: it rebuilds kernels_sm86.o for SM120, and earlier steps need the SM86 build.
+      - name: Verify SM120 (RTX 50xx) kernel encodings
+        run: make -C 00-engine TARGET=nvidia-gb20x TARGET_BIN=bin/nvidia-gb20x verify-sass
 
   bmb-sim:
     name: GB202 BM-B M1 QEMU/OVMF sim suite
